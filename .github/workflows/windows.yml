@@ -1,0 +1,32 @@
+name: Mirage Windows build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -A x64
+      - name: Compile
+        run: cmake --build build --config Release
+      - name: Synthetic motion and transfer test (WARP only)
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item build/Release/Mirage.exe out/
+          Copy-Item README.md out/
+          (Get-FileHash out/Mirage.exe -Algorithm SHA256).Hash | Set-Content out/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SplitFrame-Mirage-Windows-x64
+          path: out/
+          if-no-files-found: error
