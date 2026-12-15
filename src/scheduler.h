@@ -55,3 +55,24 @@ constexpr bool pressure_test(){
 }
 static_assert(frame_schedule_test());
 static_assert(pressure_test());
+
+// Estimate the sustainable source submission rate without increasing the number
+// of outstanding readbacks. Age includes source GPU scheduling, not just PCIe.
+struct ReadbackAdmission {
+    double age=0;unsigned pressure=0;
+    constexpr void completed(double ms){age=age==0?ms:age*0.8+ms*0.2;if(pressure)--pressure;}
+    constexpr void full(){if(pressure<8)pressure+=2;}
+    constexpr double spacing(double target)const{
+        double paced=age/3.0;
+        if(pressure&&paced<target*1.25)paced=target*1.25;
+        if(paced<target)paced=target;
+        return paced>100.0&&target<=100.0?100.0:paced;
+    }
+};
+constexpr bool admission_test(){
+    ReadbackAdmission a;if(a.spacing(16)!=16)return false;
+    a.completed(240);if(a.spacing(16)!=80)return false;
+    a.full();for(int i=0;i<40;++i)a.completed(1);
+    return a.spacing(16)==16;
+}
+static_assert(admission_test());
