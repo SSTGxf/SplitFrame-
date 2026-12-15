@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <mmsystem.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
@@ -615,6 +616,7 @@ static LRESULT CALLBACK hud_proc(HWND w,UINT m,WPARAM a,LPARAM b){
 }
 struct Hud{
     HWND w=nullptr;
+    Clock::time_point lastMove=Clock::now()-1s;
     explicit Hud(bool enable){
         if(!enable)return;
         WNDCLASSW c{};c.lpfnWndProc=hud_proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"SplitFrameHud";
@@ -627,10 +629,15 @@ struct Hud{
     void hide(){if(w)ShowWindow(w,SW_HIDE);}
     void move(HWND dest){
         if(!w||!IsWindowVisible(dest)||IsIconic(dest)){hide();return;}
+        auto now=Clock::now();if(now-lastMove<150ms&&IsWindowVisible(w))return;lastMove=now;
         RECT r{};GetWindowRect(dest,&r);
         SetWindowPos(w,HWND_TOPMOST,r.left+14,r.top+38,460,32,SWP_NOACTIVATE|SWP_SHOWWINDOW);
     }
     void update(std::wstring const& text){if(w){SetWindowTextW(w,text.c_str());InvalidateRect(w,nullptr,FALSE);}}
+};
+struct TimerPeriod{
+    bool active=timeBeginPeriod(1)==TIMERR_NOERROR;
+    ~TimerPeriod(){if(active)timeEndPeriod(1);}
 };
 struct EventGuard{
     HANDLE handle=nullptr;
@@ -643,7 +650,7 @@ struct EventGuard{
 static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gpu const& source,Gpu const& fg) {
     require(GraphicsCaptureSession::IsSupported(),"Windows Graphics Capture unsupported.");
     HWND src=target_window(opt);
-    EventGuard stop(opt.stopEvent);
+    EventGuard stop(opt.stopEvent);TimerPeriod timing;
     auto factory=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
     GraphicsCaptureItem item{nullptr};
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
@@ -681,6 +688,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     double transfer=0,pair=0,bytes=0,gpuMs=0,cadence=ms(interval),readbackMs=0,copyMs=0,uploadMs=0,presentMs=0,queueMs=0;
     unsigned presentDrops=0,attempts=0,poor=0,good=0;
     bool paused=false,keyWasDown=false;
+    RECT lastOverlay{};auto trackAt=Clock::now()-1s;
     GpuTimer gpuTimer(fg);std::vector<uint8_t> prior;
     auto present=[&](){
         com_ptr<ID3D11Texture2D> back;
@@ -701,7 +709,11 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         keyWasDown=key;
         if(opt.overlay){
             if(GetForegroundWindow()!=src||IsIconic(src)){ShowWindow(dest,SW_HIDE);hud.hide();std::this_thread::sleep_for(15ms);lastReal=now;continue;}
-            RECT r{};GetWindowRect(src,&r);SetWindowPos(dest,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+            if(now-trackAt>=100ms||!IsWindowVisible(dest)){
+                RECT r{};GetWindowRect(src,&r);
+                if(!EqualRect(&r,&lastOverlay)||!IsWindowVisible(dest))SetWindowPos(dest,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+                lastOverlay=r;trackAt=now;
+            }
         }
         hud.move(dest);
         auto frame=producer.take();
@@ -815,7 +827,7 @@ int wmain(int argc,wchar_t** argv) {
         if(opt.list||(!opt.test&&!opt.benchmark&&!opt.scaleTest&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
         if(opt.warp) {
             std::cout<<"WARP synthetic test: no physical hardware validation.\n";
-            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.scaleTest)return scale_test(s);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
+            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
         }
         if(opt.source<0)opt.source=unique_vendor(all,0x1002);
         if(opt.fg<0)opt.fg=unique_vendor(all,0x10de);

@@ -7,7 +7,7 @@ add_executable(Mirage src/main.cpp)
 target_compile_features(Mirage PRIVATE cxx_std_20)
 target_compile_definitions(Mirage PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(Mirage PRIVATE /W4 /EHsc /utf-8)
-target_link_libraries(Mirage PRIVATE d3d11 dxgi d3dcompiler windowsapp user32 setupapi gdi32)
+target_link_libraries(Mirage PRIVATE d3d11 dxgi d3dcompiler windowsapp user32 setupapi gdi32 winmm)
 enable_testing()
 add_test(NAME mirage_warp_motion COMMAND Mirage --self-test --warp)
 set_tests_properties(mirage_warp_motion PROPERTIES TIMEOUT 90)
@@ -21,3 +21,6 @@ set_tests_properties(mirage_warp_balanced mirage_warp_quality PROPERTIES TIMEOUT
 
 add_test(NAME mirage_warp_downscale COMMAND Mirage --scale-test --warp)
 set_tests_properties(mirage_warp_downscale PROPERTIES TIMEOUT 90)
+
+add_test(NAME mirage_warp_compare COMMAND Mirage --compare --warp --width 128 --height 96)
+set_tests_properties(mirage_warp_compare PROPERTIES TIMEOUT 90)

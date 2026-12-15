@@ -30,6 +30,8 @@ void Estimate(uint3 id : SV_DispatchThreadID) {
     int2 best = int2(0,0);
     float residual = cost(origin,best);
     float score = residual;
+    // Fermi-oriented fast path: skip the search for essentially stationary blocks.
+    if(quality==0 && residual<0.001){motionOut[id.xy]=float4(0,0,residual,1);return;}
     int radius=quality==0?8:quality==1?12:16;
     int step=quality==2?2:4;
     [loop] for(int dy=-radius;dy<=radius;dy+=step)

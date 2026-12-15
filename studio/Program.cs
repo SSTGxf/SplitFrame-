@@ -87,7 +87,7 @@ internal sealed class Studio : Form
     bool webReady=false;
     readonly JsonSerializerOptions jsonOptions=new(){PropertyNamingPolicy=JsonNamingPolicy.CamelCase};
     EventWaitHandle? stopEvent;
-    int targetPid=0,suppressedPid=0;
+    int targetPid=0,suppressedPid=0,activeSourceIndex=-1,activeFgIndex=-1;
     bool diagnostic=false, busy=false, loading=false, closing=false;
     string current="Dashboard",hardware="",lastMetric="No telemetry yet";
     Profile? manualProfile;
@@ -172,9 +172,9 @@ internal sealed class Studio : Form
         var payload=new{type="state",force,state=new{
             games=prefs.Games,selected=prefs.Selected,adapters=adapters.Select(a=>new{a.Index,a.Label,a.Identity,outputs=outputs.GetValueOrDefault(a.Index)??new List<string>()}),
             windows,metric=metrics,captureHistory=captureHistory.ToArray(),presentHistory=presentHistory.ToArray(),hardware,log=log.Text,
-            running=worker!=null,diagnostic,activeGame=worker!=null?manualProfile?.Name:null,
+            running=worker!=null,diagnostic,activeGame=worker!=null&&!diagnostic?manualProfile?.Name:null,
             auto=prefs.Auto,startup=prefs.StartWithWindows,minimize=prefs.MinimizeToTray,
-            sourceIndex=Index(si),fgIndex=Index(fi)
+            sourceIndex=Index(si),fgIndex=Index(fi),activeSourceIndex,activeFgIndex
         }};
         try{web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(payload,jsonOptions));}catch(InvalidOperationException){}
     }
@@ -503,7 +503,7 @@ internal sealed class Studio : Form
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
         if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(p.Vsync)args.Add("--vsync");if(p.Hud)args.Add("--hud");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
-        targetPid=w.Pid;manualProfile=p;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";
+        targetPid=w.Pid;manualProfile=new Profile{Name=p.Name};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";
         csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height");
         try{
             string eventName=@"Local\SplitFrame.Stop."+Guid.NewGuid().ToString("N");
@@ -533,7 +533,7 @@ internal sealed class Studio : Form
             p=new Process{StartInfo=info,EnableRaisingEvents=true};
             p.OutputDataReceived+=(_,e)=>Dispatch(p,e.Data);
             p.ErrorDataReceived+=(_,e)=>Dispatch(p,e.Data);
-            p.Exited+=(_,_)=>{if(!closing&&IsHandleCreated)try{BeginInvoke(new Action(()=>Ended(p)));}catch(InvalidOperationException){}};
+            p.Exited+=(_,_)=>{try{p.WaitForExit();}catch(InvalidOperationException){}if(!closing&&IsHandleCreated)try{BeginInvoke(new Action(()=>Ended(p)));}catch(InvalidOperationException){}};
             p.Start();worker=p;diagnostic=test;p.BeginOutputReadLine();p.BeginErrorReadLine();Append(test?"Diagnostic started.":"Mirage starting.");
         }catch(Exception e){p?.Dispose();worker=null;Append("Engine start failed: "+e.Message);}
         RefreshStatus();
@@ -578,7 +578,7 @@ internal sealed class Studio : Form
         status.ForeColor=worker==null?Muted:Green;
         if(startButton!=null)startButton.Text=worker==null?"Start frame generation":"Stop Mirage";
         activeGame.Text=worker==null?"No active capture":diagnostic?"Running GPU diagnostics":manualProfile?.Name??"Active capture";
-        if(worker==null){lastMetric="No active capture";captureHistory.Clear();presentHistory.Clear();UpdateMetrics(null);}
+        if(worker==null){activeSourceIndex=activeFgIndex=-1;lastMetric="No active capture";captureHistory.Clear();presentHistory.Clear();UpdateMetrics(null);}
         PushWeb(true);
     }
     void Append(string msg)
