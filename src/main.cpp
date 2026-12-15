@@ -27,6 +27,9 @@
 #include <memory>
 #include <cmath>
 #include <dxgi1_4.h>
+#include <setupapi.h>
+#include <devpropdef.h>
+#include <sstream>
 #include "shaders.h"
 
 using winrt::com_ptr;
@@ -63,12 +66,49 @@ static std::vector<DXGI_OUTPUT_DESC> outputs(Adapter const& a) {
     }
     return out;
 }
+// Read PCI bus properties only if the display device uniquely matches the DXGI PCI IDs.
+// Device properties are snapshots, not a throughput benchmark.
+static void pci_link(DXGI_ADAPTER_DESC1 const& d) {
+    constexpr GUID display{0x4d36e968,0xe325,0x11ce,{0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18}};
+    constexpr GUID pci{0x3ab22e31,0x8264,0x4b4e,{0x9a,0xf5,0xa8,0xd2,0xd8,0xe3,0x3e,0x62}};
+    HDEVINFO set=SetupDiGetClassDevsW(&display,nullptr,nullptr,DIGCF_PRESENT);
+    if(set==INVALID_HANDLE_VALUE)return;
+    struct Guard { HDEVINFO h; ~Guard(){SetupDiDestroyDeviceInfoList(h);} } guard{set};
+    wchar_t key[64]{};swprintf_s(key,L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X",d.VendorId,d.DeviceId,d.SubSysId);
+    SP_DEVINFO_DATA chosen{};unsigned matches=0;
+    for(DWORD i=0;;++i){
+        SP_DEVINFO_DATA item{};item.cbSize=sizeof(item);
+        if(!SetupDiEnumDeviceInfo(set,i,&item))break;
+        wchar_t id[1024]{};
+        if(SetupDiGetDeviceInstanceIdW(set,&item,id,1024,nullptr)&&lower(id).starts_with(lower(key))){chosen=item;++matches;}
+    }
+    if(matches!=1){std::wcout<<L"    PCIe snapshot unavailable (no unique PnP match)\n";return;}
+    auto prop=[&](DWORD index){
+        DEVPROPKEY k{pci,index};DEVPROPTYPE type=0;DWORD value=0;
+        return SetupDiGetDevicePropertyW(set,&chosen,&k,&type,reinterpret_cast<PBYTE>(&value),sizeof(value),nullptr,0)
+            &&type==DEVPROP_TYPE_UINT32?value:0u;
+    };
+    DWORD speed=prop(9),width=prop(10),maxSpeed=prop(11),maxWidth=prop(12);
+    if(speed&&width)std::wcout<<L"    PCIe current generation code="<<speed<<L" x"<<width<<L" (PnP snapshot; may idle down)\n";
+    else std::wcout<<L"    PCIe current link unavailable\n";
+    if(maxSpeed&&maxWidth)std::wcout<<L"    PCIe maximum device link code="<<maxSpeed<<L" x"<<maxWidth<<L"\n";
+}
 static void list(std::vector<Adapter> const& all) {
     for(size_t i=0;i<all.size();++i) {
         auto const& a=all[i]; auto const& d=a.desc;
         std::wcout<<i<<L": "<<d.Description<<L" vendor=0x"<<std::hex<<d.VendorId
-          <<L" device=0x"<<d.DeviceId<<std::dec<<L" dedicated MiB="<<d.DedicatedVideoMemory/(1024*1024)
+          <<L" device=0x"<<d.DeviceId<<L" subsys=0x"<<d.SubSysId<<std::dec<<L" dedicated MiB="<<d.DedicatedVideoMemory/(1024*1024)
           <<((d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)?L" [software]":L"")<<L"\n";
+        if(!(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            pci_link(d);
+            auto desc=lower(d.Description);
+            if(desc.find(L"gtx 570")!=std::wstring::npos)std::wcout<<L"    Architecture: Fermi (model identification)\n";
+            if(desc.find(L"rx 5700")!=std::wstring::npos)std::wcout<<L"    Architecture: RDNA 1 (model identification)\n";
+            D3D_FEATURE_LEVEL request=D3D_FEATURE_LEVEL_11_0,actual{};
+            com_ptr<ID3D11Device> test;
+            HRESULT hr=D3D11CreateDevice(a.ptr.get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,&request,1,D3D11_SDK_VERSION,test.put(),&actual,nullptr);
+            std::wcout<<L"    FL11_0 device creation: "<<(SUCCEEDED(hr)?L"passed":L"failed")<<L"\n";
+        }
         com_ptr<IDXGIAdapter3> modern;
         if(SUCCEEDED(a.ptr->QueryInterface(__uuidof(IDXGIAdapter3),modern.put_void()))){
             DXGI_QUERY_VIDEO_MEMORY_INFO info{};
@@ -116,6 +156,46 @@ static com_ptr<ID3D11ComputeShader> shader(Gpu const& g,const char* entry) {
     return cs;
 }
 
+static void budget_guard(Gpu const& g,UINT64 needed) {
+    auto dxgi=g.dev.as<IDXGIDevice>();com_ptr<IDXGIAdapter> a;check_hresult(dxgi->GetAdapter(a.put()));
+    com_ptr<IDXGIAdapter3> modern;
+    if(SUCCEEDED(a->QueryInterface(__uuidof(IDXGIAdapter3),modern.put_void()))){
+        DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+        if(SUCCEEDED(modern->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&m))&&m.Budget>0)
+            require(m.CurrentUsage<m.Budget&&needed<=m.Budget-m.CurrentUsage,"Insufficient reported local video memory budget for capture buffers.");
+    }
+}
+struct GpuTimer {
+    struct Slot { com_ptr<ID3D11Query> disjoint,begin,end;bool pending=false; };
+    Gpu const& g;std::array<Slot,4> slots;int active=-1;size_t cursor=0;
+    explicit GpuTimer(Gpu const& gpu):g(gpu){
+        for(auto& s:slots){
+            D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT,0};
+            if(FAILED(g.dev->CreateQuery(&d,s.disjoint.put())))return;
+            d.Query=D3D11_QUERY_TIMESTAMP;
+            if(FAILED(g.dev->CreateQuery(&d,s.begin.put()))||FAILED(g.dev->CreateQuery(&d,s.end.put())))return;
+        }
+    }
+    void start(){
+        auto& s=slots[cursor];if(s.pending||!s.disjoint||!s.begin||!s.end)return;
+        active=static_cast<int>(cursor);g.ctx->Begin(s.disjoint.get());g.ctx->End(s.begin.get());
+    }
+    void stop(){
+        if(active<0)return;auto& s=slots[static_cast<size_t>(active)];
+        g.ctx->End(s.end.get());g.ctx->End(s.disjoint.get());s.pending=true;active=-1;cursor=(cursor+1)%slots.size();
+    }
+    void collect(double& total,unsigned& count){
+        for(auto& s:slots)if(s.pending){
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};UINT64 a=0,b=0;
+            auto flags=D3D11_ASYNC_GETDATA_DONOTFLUSH;
+            if(g.ctx->GetData(s.disjoint.get(),&d,sizeof(d),flags)!=S_OK||
+                g.ctx->GetData(s.begin.get(),&a,sizeof(a),flags)!=S_OK||
+                g.ctx->GetData(s.end.get(),&b,sizeof(b),flags)!=S_OK)continue;
+            s.pending=false;
+            if(!d.Disjoint&&d.Frequency&&b>=a){total+=double(b-a)*1000.0/double(d.Frequency);++count;}
+        }
+    }
+};
 struct Pipeline {
     Gpu const& source; Gpu const& fg; UINT w,h,bw,bh;
     com_ptr<ID3D11Texture2D> stage,frames[2],motion,result;
@@ -126,6 +206,10 @@ struct Pipeline {
     Pipeline(Gpu const& s,Gpu const& f,UINT width,UINT height):source(s),fg(f),w(width),h(height),
       bw((w+15)/16),bh((h+15)/16) {
         require(w>0&&h>0&&w<=4096&&h<=4096,"Unsupported capture dimensions.");
+        // Conservative allocation preflight; not a reservation or a complete WDDM budget controller.
+        UINT64 frameBytes=UINT64(w)*h*4;
+        budget_guard(s,frameBytes*7);
+        budget_guard(f,frameBytes*6+UINT64(bw)*bh*16);
         stage=texture(s,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,0,true);
         for(int i=0;i<2;++i) {
             frames[i]=texture(f,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,D3D11_BIND_SHADER_RESOURCE);
@@ -378,7 +462,7 @@ static int live(Options const& opt,Adapter const& a,Gpu const& source,Gpu const&
     auto start=Clock::now(),last=start-10s,lastLog=start;
     auto interval=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/opt.base));
     int next=0; bool first=true; unsigned captured=0,presents=0,dropped=0,generated=0,duplicates=0,cuts=0;
-    double transfer=0,pair=0,bytes=0;
+    double transfer=0,pair=0,bytes=0,gpuMs=0;unsigned gpuCount=0;GpuTimer gpuTimer(fg);
     auto lastQueued=start-10s,lastReal=start;
 
     auto present=[&](){
@@ -423,7 +507,7 @@ static int live(Options const& opt,Adapter const& a,Gpu const& source,Gpu const&
             auto began=Clock::now();transfer+=readback;bytes+=double(w)*h*4;
             auto elapsed=first?interval:at-last;last=at;lastReal=now;++captured;
             if(!first&&!p->cut) {
-                p->generate(1-next,next,true);
+                gpuTimer.start();p->generate(1-next,next,true);gpuTimer.stop();
                 auto mid=Clock::now();present();++generated;
                 auto half=std::min(elapsed,interval*2)/2;
                 std::this_thread::sleep_until(mid+half);
@@ -431,13 +515,14 @@ static int live(Options const& opt,Adapter const& a,Gpu const& source,Gpu const&
             p->generate(next,next,false);present();pair+=ms(Clock::now()-began);
             first=false;next=1-next;
         }else std::this_thread::sleep_for(1ms);
+        gpuTimer.collect(gpuMs,gpuCount);
         auto end=Clock::now();
         if(end-lastLog>=1s) {
             double seconds=std::chrono::duration<double>(end-lastLog).count();
             std::cout<<std::fixed<<std::setprecision(2)<<"METRIC "<<captured/seconds<<","<<generated/seconds<<","<<presents/seconds
               <<","<<dropped<<","<<duplicates<<","<<cuts<<","<<transfer/std::max(1u,captured)
-              <<","<<pair/std::max(1u,captured)<<","<<bytes/seconds/1000000.0<<std::endl;
-            captured=presents=dropped=generated=duplicates=cuts=0;transfer=pair=bytes=0;lastLog=end;
+              <<","<<pair/std::max(1u,captured)<<","<<bytes/seconds/1000000.0<<","<<(gpuCount?gpuMs/gpuCount:-1.0)<<std::endl;
+            captured=presents=dropped=generated=duplicates=cuts=gpuCount=0;transfer=pair=bytes=gpuMs=0;lastLog=end;
         }
     }
     session.Close();pool.Close();if(IsWindow(dest))DestroyWindow(dest);

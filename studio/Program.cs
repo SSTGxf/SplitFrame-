@@ -65,7 +65,7 @@ internal sealed class Studio : Form
     readonly System.Windows.Forms.Timer timer=new(){Interval=1500};
     readonly NotifyIcon tray=new();
     readonly TextBox log=new(){Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,Height=190,Dock=DockStyle.Top};
-    readonly Label capture=new(), generated=new(), presented=new(), transfer=new(), pair=new(), dropped=new(), throughput=new();
+    readonly Label capture=new(), generated=new(), presented=new(), transfer=new(), pair=new(), dropped=new(), throughput=new(), gpuTime=new();
     readonly Label activeGame=new();
     readonly Panel chart=new(){Height=150,Dock=DockStyle.Top};
     ListBox? games;
@@ -112,7 +112,7 @@ internal sealed class Studio : Form
     }
     void LoadPrefs()
     {
-        try{var path=Path.Combine(root,"profiles.json");if(File.Exists(path))prefs=JsonSerializer.Deserialize<Preferences>(File.ReadAllText(path))??new();}
+        try{var path=Path.Combine(root,"profiles.json");if(File.Exists(path))prefs=JsonSerializer.Deserialize<Preferences>(File.ReadAllText(path))??new();if(prefs.Selected>=prefs.Games.Count||prefs.Selected< -1)prefs.Selected=-1;}
         catch(Exception e){MessageBox.Show("Could not load profiles: "+e.Message);}
     }
     void SavePrefs()
@@ -159,8 +159,8 @@ internal sealed class Studio : Form
         startButton=Button("Start frame generation");startButton.Click+=(_,_)=>{if(worker!=null)Stop(true);else StartSelected();};
         var quick=Button("Select game",false);quick.Click+=(_,_)=>ShowPage("Games");
         Add(page,Card("MIRAGE • 2× interpolation",activeGame,Row(startButton,quick)));
-        foreach(var l in new[]{capture,generated,presented,transfer,pair,dropped,throughput}){l.AutoSize=true;l.Font=new Font("Segoe UI",12);l.ForeColor=TextColor;}
-        Add(page,Card("LIVE ENGINE TELEMETRY",Row(capture,generated,presented),Row(transfer,pair,dropped,throughput),chart,Label("Purple: unique captures/s   •   Green: successful Present calls/s (not scanout FPS)",9,Muted)));
+        foreach(var l in new[]{capture,generated,presented,transfer,pair,dropped,throughput,gpuTime}){l.AutoSize=true;l.Font=new Font("Segoe UI",12);l.ForeColor=TextColor;}
+        Add(page,Card("LIVE ENGINE TELEMETRY",Row(capture,generated,presented),Row(transfer,pair,dropped,throughput,gpuTime),chart,Label("Purple: unique captures/s   •   Green: successful Present calls/s (not scanout FPS)",9,Muted)));
         var export=Button("Export session CSV",false);export.Click+=(_,_)=>Export();
         Add(page,Card("DIAGNOSTICS",Label("Capture and presentation counts are not game-native FPS. GPU usage, temperature and display scanout are not reported by this build.",9,Muted),log,Row(export)));
         UpdateMetrics(null);
@@ -204,7 +204,7 @@ internal sealed class Studio : Form
         var test=Button("GPU compatibility test");test.Click+=(_,_)=>StartDiagnostic(false,1280,720);
         var b720=Button("Benchmark 720p",false);b720.Click+=(_,_)=>StartDiagnostic(true,1280,720);
         var b1080=Button("Benchmark 1080p",false);b1080.Click+=(_,_)=>StartDiagnostic(true,1920,1080);
-        Add(page,Card("DETECTED ADAPTERS",hardwareText,Row(refresh),Label("PCIe generation/lane width, temperature, system-wide GPU utilization and architecture are not exposed by this backend. Use GPU-Z to verify the physical link.",9,Muted)));
+        Add(page,Card("DETECTED ADAPTERS",hardwareText,Row(refresh),Label("PCIe PnP snapshot is shown where supported (may idle down). GPU temperature and utilization are unavailable in this backend. Verify loaded link with GPU-Z.",9,Muted)));
         Add(page,Card("VALIDATION • selected profile GPU pair",Row(test,b720,b1080),Label("Benchmark reports blocking transfer CPU wall time and synchronized generation + readback; not PCIe link speed or game performance.",9,Muted),log));
     }
     void Settings()
@@ -246,7 +246,7 @@ internal sealed class Studio : Form
     }
     int FindAdapter(string? identity,string vendor)
     {
-        if(!string.IsNullOrEmpty(identity))return adapters.FindIndex(a=>a.Identity==identity);
+        if(!string.IsNullOrEmpty(identity)){var hits=adapters.Select((a,i)=>(a,i)).Where(x=>x.a.Identity==identity).ToList();return hits.Count==1?hits[0].i:-1;}
         var matches=adapters.Select((a,i)=>(a,i)).Where(x=>x.a.Identity.Contains(vendor,StringComparison.OrdinalIgnoreCase)).ToList();
         return matches.Count==1?matches[0].i:-1;
     }
@@ -347,7 +347,7 @@ internal sealed class Studio : Form
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
         if(p.Fullscreen)args.Add("--fullscreen");
         targetPid=w.Pid;manualProfile=p;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";
-        csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,readback_queue_cpu_ms,pair_wall_ms,frame_payload_MBps");
+        csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,readback_queue_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms");
         Run(args,false);
         if(worker==null)targetPid=0;
     }
@@ -355,7 +355,7 @@ internal sealed class Studio : Form
     {
         if(worker!=null){Append("Stop the active engine first.");return;}
         CommitProfile();
-        if(Selected is not Profile p){Append("Select a game profile and GPU pair first.");return;}
+        var p=Selected??new Profile();
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{bench?"--benchmark":"--self-test","--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString()};
         if(bench)args.AddRange(new[]{"--width",w.ToString(),"--height",h.ToString()});
@@ -426,12 +426,12 @@ internal sealed class Studio : Form
     void UpdateMetrics(string? data)
     {
         var v=(data??lastMetric).Split(',');
-        double[] n=new double[9];
-        bool valid=v.Length==9;
-        if(valid)for(int i=0;i<9;i++)valid &= double.TryParse(v[i],NumberStyles.Float,CultureInfo.InvariantCulture,out n[i]);
+        double[] n=new double[10];
+        bool valid=v.Length==10;
+        if(valid)for(int i=0;i<10;i++)valid &= double.TryParse(v[i],NumberStyles.Float,CultureInfo.InvariantCulture,out n[i]);
         string V(int i)=>valid?n[i].ToString("0.0",CultureInfo.InvariantCulture):"—";
         capture.Text="CAPTURE  "+V(0)+" fps     ";generated.Text="FG  "+V(1)+" fps     ";presented.Text="PRESENT  "+V(2)+" fps";
-        dropped.Text="SKIPPED  "+V(3)+"     ";transfer.Text="TRANSFER  "+V(6)+" ms     ";pair.Text="PAIR  "+V(7)+" ms     ";throughput.Text="PAYLOAD  "+V(8)+" MB/s";
+        dropped.Text="SKIPPED  "+V(3)+"     ";transfer.Text="TRANSFER  "+V(6)+" ms     ";pair.Text="PAIR  "+V(7)+" ms     ";throughput.Text="PAYLOAD  "+V(8)+" MB/s     ";gpuTime.Text="FG GPU  "+(valid&&n[9]>=0?V(9):"—")+" ms";
         if(valid&&data!=null){captureHistory.Enqueue((float)n[0]);presentHistory.Enqueue((float)n[2]);while(captureHistory.Count>90)captureHistory.Dequeue();while(presentHistory.Count>90)presentHistory.Dequeue();}
         chart.Invalidate();
     }
