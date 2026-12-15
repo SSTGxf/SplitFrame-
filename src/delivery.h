@@ -116,9 +116,17 @@ class FrameDelivery {
     void native_clear(){
         for(auto& i:nativeImages)if(i.state==2){if(i.phase)++stats.stale;else ++stats.abandoned;native_retire(i);}
     }
-    void native_tick(){
-        native_poll();auto now=Clock::now();
-        if(now>=nativeMonitorCheck){
+    // Only the diagnostic supplies a virtual clock and Present result.
+    struct Replay {
+        Clock::time_point now{};
+        HRESULT result=S_OK;
+        bool capacityReady=true;
+        std::chrono::microseconds blocking{0};
+        std::vector<unsigned> order;
+    };
+    void native_tick(Replay* replay=nullptr){
+        native_poll();auto now=replay?replay->now:Clock::now();
+        if(!replay&&now>=nativeMonitorCheck){
             DXGI_SWAP_CHAIN_DESC desc{};if(SUCCEEDED(swap->GetDesc(&desc))){
                 MONITORINFOEXW info{};info.cbSize=sizeof(info);DEVMODEW mode{};mode.dmSize=sizeof(mode);
                 if(GetMonitorInfoW(MonitorFromWindow(desc.OutputWindow,MONITOR_DEFAULTTONEAREST),reinterpret_cast<MONITORINFO*>(&info))&&EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&mode)&&mode.dmDisplayFrequency>1){
@@ -146,9 +154,16 @@ class FrameDelivery {
             ++stats.stale;++stats.deadlineMisses;native_retire(i);return;
         }
         if(now<due||!i.buffer.poll(fg))return;
-        bool ready=!capacity||WaitForSingleObject(capacity,0)==WAIT_OBJECT_0;
+        bool ready=replay?replay->capacityReady:(!capacity||WaitForSingleObject(capacity,0)==WAIT_OBJECT_0);
         if(!ready&&now<i.deadline)return;
         if(!ready&&!real){++stats.capacitySkips;native_retire(i);return;}
+        auto before=now;
+        HRESULT hr=S_OK;
+        if(replay){
+            ++stats.attempts;
+            replay->order.push_back(i.phase);
+            hr=replay->result;
+        }else{
         if(i.buffer.w!=swapW||i.buffer.h!=swapH){
             fg.ctx->ClearState();check_hresult(swap->ResizeBuffers(0,i.buffer.w,i.buffer.h,DXGI_FORMAT_UNKNOWN,flags));swapW=i.buffer.w;swapH=i.buffer.h;
         }
@@ -158,16 +173,17 @@ class FrameDelivery {
         // Real retries re-copy the image and keep it queued until accepted/abandoned.
         i.buffer.submit(fg);fg.ctx->Flush();
         stats.copyMs+=ms(Clock::now()-copyStart);
-        auto before=Clock::now();auto qb=qpc();++stats.attempts;
+        before=Clock::now();auto qb=qpc();++stats.attempts;
         presentStarted=monotonic_us();
-        auto hr=swap->Present(sync?1u:0u,nativeBlocking?0:DXGI_PRESENT_DO_NOT_WAIT);
+        hr=swap->Present(sync?1u:0u,nativeBlocking?0:DXGI_PRESENT_DO_NOT_WAIT);
         presentStarted=0;auto qe=qpc();stats.presentMs+=ms(Clock::now()-before);
         auto id=i.retries?allocate_id():i.id;
         if(nativeTrace.is_open()&&id<=1000000){nativeTrace<<GetCurrentProcessId()<<','<<id<<','<<i.source<<','<<(real?(i.repeat?"repeat":"real"):"midpoint")<<','<<qb<<','<<qe<<','<<(hr==S_OK?1:0)<<','<<static_cast<long>(hr)<<','<<(i.marker?1:0)<<'\n';}
+        }
         if(!nativeBlocking&&(hr==DXGI_ERROR_INVALID_CALL||hr==DXGI_ERROR_UNSUPPORTED||hr==E_INVALIDARG)){nativeBlocking=true;std::cout<<"FERMI NATIVE: driver requires blocking Present."<<std::endl;}
         else if(FAILED(hr)&&hr!=DXGI_ERROR_WAS_STILL_DRAWING)check_hresult(hr);
         if(hr==S_OK){
-            auto returned=Clock::now();
+            auto returned=replay?now+replay->blocking:Clock::now();
             if(lastReturn!=Clock::time_point{}&&stats.intervals.size()<4096)
                 stats.intervals.push_back(ms(returned-lastReturn));
             lastReturn=returned;
@@ -179,7 +195,7 @@ class FrameDelivery {
             native_retire(i);
         }else{
             ++stats.rejected;
-            if(real){++stats.realRejected;if(++i.retries<3&&now<i.deadline){++stats.retries;i.due=Clock::now()+2ms;}else{++stats.abandoned;native_retire(i);}}
+            if(real){++stats.realRejected;if(++i.retries<3&&now<i.deadline){++stats.retries;i.due=(replay?now:Clock::now())+2ms;}else{++stats.abandoned;native_retire(i);}}
             else {++stats.failedPhases;native_retire(i);}
         }
         stats.blocking=nativeBlocking;
@@ -472,6 +488,72 @@ public:
     void check_failure(){std::lock_guard lock(mutex);if(failure)std::rethrow_exception(failure);}
     // Exercises the actual native allocator, publication and retirement without
     // relying on desktop composition or a physical display in CI.
+    int test_delivery_replay(){
+        require(native&&opt.vsync&&atlasPlanes==3,"Replay requires native VSync.");
+        Replay r;
+        r.now=Clock::now();
+        auto drain=[&](){
+            auto limit=Clock::now()+5s;
+            while(nativeCount()&&Clock::now()<limit){native_poll();std::this_thread::yield();}
+            require(!nativeCount(),"Delivery failed to retire every texture.");
+        };
+        uint64_t source=0;
+        auto submit=[&](unsigned count,int64_t period){
+            int slot=reserve(count,true);
+            require(slot>=0&&admitted(count)==count&&prepare(slot,64,32),"Replay admission failed.");
+            publish(slot,++source,count>1?allocate_id():0,count>2?allocate_id():0,false,false,period/2,r.now);
+            // Anchor the actual published deadlines to deterministic source time.
+            for(auto& img:nativeImages)if(img.state==2&&img.source==source){
+                auto shift=r.now-img.published;
+                img.due+=shift;img.deadline+=shift;img.published=r.now;
+            }
+        };
+        using us=std::chrono::microseconds;
+        nativeRefreshUs=16666;
+        auto run=[&](unsigned fps,unsigned ceiling,unsigned expected){
+            RefreshBudget budget;
+            stats={};r.order.clear();r.blocking=us(nativeRefreshUs);
+            nativeLastAccepted=r.now-1s;lastReturn={};
+            for(unsigned n=0;n<fps;++n){
+                auto count=budget.choose(ceiling,1000.0/fps,60,overdue_real());
+                auto period=1000000/fps;
+                submit(count,period);
+                // Independent ideal output slots, not the scheduler's own step.
+                auto step=1000000/expected;
+                for(unsigned j=0;j<count;++j){
+                    size_t prev=r.order.size();
+                    native_tick(&r);
+                    require(r.order.size()==prev+1&&r.order.back()==(j+1==count?0:j+1),"Phase lost, late or out of order.");
+                    r.now+=us(step);
+                }
+                drain();
+            }
+            auto p95=stats.p95();
+            std::cout<<"REPLAY source="<<fps<<" real="<<stats.real<<" generated="<<stats.midpoints
+                     <<" stale="<<stats.stale<<" p95_ms="<<p95<<std::endl;
+            require(stats.real==fps&&stats.accepted==expected&&!stats.stale&&!stats.abandoned,"Delivery throughput regressed.");
+            require(p95>0&&p95<=1000.0/expected+0.01,"Replay pacing regression.");
+        };
+        run(18,2,36);run(20,3,60);run(40,2,60);run(60,3,60);
+        stats={};r.order.clear();r.blocking=us(0);
+        r.now+=1s;submit(2,50000);
+        r.capacityReady=false;native_tick(&r);
+        require(r.order.empty(),"Submitted without capacity.");
+        r.now+=25ms;r.capacityReady=true;native_tick(&r);
+        require(stats.deadlineMisses==1&&stats.stale==1,"Expired phase displaced real frame.");
+        r.result=DXGI_ERROR_WAS_STILL_DRAWING;native_tick(&r);
+        require(stats.retries==1&&!stats.real,"Real retry not scheduled.");
+        r.result=S_OK;r.now+=1ms;native_tick(&r);
+        require(stats.attempts==1,"Premature real retry.");
+        r.now+=1ms;native_tick(&r);drain();
+        require(stats.real==1&&stats.attempts==2&&!stats.abandoned,"Real frame lost after retry.");
+        r.now+=1s;submit(3,50000);set_visible(false);drain();set_visible(true);
+        require(stats.abandoned==1&&stats.stale==3,"Hidden queue not cleared.");
+        r.now+=1s;submit(1,50000);native_tick(&r);drain();
+        require(stats.real==2,"No delivery after recovery.");
+        std::cout<<"REPLAY PASS capacity expiry retries recovery"<<std::endl;
+        return 0;
+    }
     int test_native_pool(){
         require(native&&atlasPlanes==3,"Native triple diagnostic requires 3x.");
         constexpr UINT w=64,h=32;
@@ -530,8 +612,8 @@ public:
         worker.join();
     }
 };
-static int native_test(Gpu const& g){
-    Options o;o.fermiNative=true;o.multiplier=3;FrameDelivery delivery(g,g,o,64,32);return delivery.test_native_pool();
+static int native_test(Gpu const& g,bool replay){
+    Options o;o.fermiNative=true;o.multiplier=3;o.vsync=replay;FrameDelivery delivery(g,g,o,64,32);return replay?delivery.test_delivery_replay():delivery.test_native_pool();
 }
 static int delivery_test(Gpu const& producer,Gpu const& output){
     constexpr UINT w=64,h=32;

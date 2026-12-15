@@ -1622,7 +1622,7 @@ int wmain(int argc,wchar_t** argv) {
         if(opt.warp) {
             require(!opt.deliveryTest,"Shared delivery test requires physical hardware; WARP is not a shared-resource compatibility gate.");
             std::cout<<"WARP synthetic test: no physical hardware validation.\n";
-            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.nativeTest)return native_test(f);if(opt.postTest)return post_test(f);if(opt.outputBufferTest)return output_buffer_test(f);if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
+            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.nativeTest)return native_test(f,opt.vsync);if(opt.postTest)return post_test(f);if(opt.outputBufferTest)return output_buffer_test(f);if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
         }
         if(opt.source<0)opt.source=unique_vendor(all,0x1002);
         if(opt.fg<0)opt.fg=unique_vendor(all,0x10de);
@@ -1632,7 +1632,7 @@ int wmain(int argc,wchar_t** argv) {
         require(!(a.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&!(b.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE),"Software adapter not allowed.");
         std::wcout<<L"Source: "<<a.desc.Description<<L"\nFG: "<<b.desc.Description<<L"\n";
         auto s=make_gpu(a.ptr.get(),false),f=make_gpu(b.ptr.get(),false);
-        if(opt.nativeTest)return native_test(f);if(opt.postTest)return post_test(f);if(opt.outputBufferTest)return output_buffer_test(f);
+        if(opt.nativeTest)return native_test(f,opt.vsync);if(opt.postTest)return post_test(f);if(opt.outputBufferTest)return output_buffer_test(f);
         if(opt.deliveryTest)return delivery_test(f,make_gpu(b.ptr.get(),false));
         if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);
         if(opt.scaleTest)return scale_test(s);

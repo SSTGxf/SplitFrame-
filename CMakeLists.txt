@@ -46,3 +46,6 @@ set_tests_properties(mirage_warp_fermi_cache_benchmark PROPERTIES TIMEOUT 90)
 
 add_test(NAME mirage_warp_fermi_native_pool COMMAND Mirage --native-test --warp)
 set_tests_properties(mirage_warp_fermi_native_pool PROPERTIES TIMEOUT 90)
+
+add_test(NAME mirage_delivery_replay COMMAND Mirage --native-test --warp --vsync)
+set_tests_properties(mirage_delivery_replay PROPERTIES TIMEOUT 90 PASS_REGULAR_EXPRESSION "REPLAY PASS capacity expiry retries recovery")
