@@ -212,7 +212,7 @@ struct Pipeline {
     com_ptr<ID3D11Texture2D> stage,frames[2],motion,result;
     com_ptr<ID3D11ShaderResourceView> input[2],motionView;
     com_ptr<ID3D11UnorderedAccessView> motionWrite,resultWrite;
-    com_ptr<ID3D11ComputeShader> estimate,interpolate;
+    com_ptr<ID3D11ComputeShader> estimate,estimateFast,interpolate;
     com_ptr<ID3D11Buffer> constants;
     Pipeline(Gpu const& s,Gpu const& f,UINT width,UINT height,bool diagnostic=true):source(s),fg(f),w(width),h(height),
       bw((w+15)/16),bh((h+15)/16) {
@@ -230,11 +230,11 @@ struct Pipeline {
         motionView=srv(f,motion.get()); motionWrite=uav(f,motion.get());
         result=texture(f,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_UNORDERED_ACCESS);
         resultWrite=uav(f,result.get());
-        estimate=shader(f,"Estimate"); interpolate=shader(f,"Interpolate");
+        estimate=shader(f,"Estimate");estimateFast=shader(f,"EstimateFast");interpolate=shader(f,"Interpolate");
         D3D11_BUFFER_DESC d{}; d.ByteWidth=32; d.Usage=D3D11_USAGE_DEFAULT; d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         check_hresult(f.dev->CreateBuffer(&d,nullptr,constants.put()));
     }
-    UINT quality=0,block=16;
+    UINT quality=0,block=16;bool fastKernel=true;
     void upload_cpu(const uint8_t* bytes,int slot) {
         fg.ctx->UpdateSubresource(frames[slot].get(),0,nullptr,bytes,w*4,0);
         check_hresult(fg.dev->GetDeviceRemovedReason());
@@ -268,8 +268,10 @@ struct Pipeline {
         if(midpoint) {
             ID3D11UnorderedAccessView* o=motionWrite.get();
             fg.ctx->CSSetShaderResources(0,2,in); fg.ctx->CSSetUnorderedAccessViews(0,1,&o,nullptr);
-            fg.ctx->CSSetShader(estimate.get(),nullptr,0);
-            fg.ctx->Dispatch(((w+block-1)/block+7)/8,((h+block-1)/block+7)/8,1); clear();
+            bool fast=fastKernel&&quality==0&&block==32;
+            fg.ctx->CSSetShader(fast?estimateFast.get():estimate.get(),nullptr,0);
+            const UINT groupY=fast?4u:8u;
+            fg.ctx->Dispatch(((w+block-1)/block+7)/8,((h+block-1)/block+groupY-1)/groupY,1); clear();
             in[2]=motionView.get();
         }
         ID3D11UnorderedAccessView* o=resultWrite.get();
@@ -431,7 +433,34 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
            std::abs(int(row[x*4+2])-expected)<=1&&row[x*4+3]==255)++pass;
         ++total;
     }
+    std::vector<uint8_t> fastPixels;
+    if(quality==0){
+        fastPixels.resize(size_t(W)*H*4);
+        for(UINT y=0;y<H;++y)std::memcpy(fastPixels.data()+size_t(y)*W*4,static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch,W*4);
+    }
     f.ctx->Unmap(read.get(),0);
+    if(quality==0){
+        p.fastKernel=false;p.generate(0,1,true);
+        f.ctx->CopyResource(read.get(),p.result.get());
+        check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));
+        bool match=true;
+        for(UINT y=0;y<H;++y)if(std::memcmp(fastPixels.data()+size_t(y)*W*4,static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch,W*4)!=0)match=false;
+        f.ctx->Unmap(read.get(),0);
+        require(match,"Performance estimator output diverged from generic estimator.");
+        std::cout<<"Performance estimator / generic output parity passed.\n";
+        p.fastKernel=true;
+        for(size_t i=0;i<pixels.size();i+=4){pixels[i]=17;pixels[i+1]=101;pixels[i+2]=231;pixels[i+3]=77;}
+        p.upload_cpu(pixels.data(),1);p.generate(1,1,false);
+        f.ctx->CopyResource(read.get(),p.result.get());
+        check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));
+        bool color=true;
+        for(UINT y=0;y<H;++y)for(UINT x=0;x<W;++x){
+            auto v=static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch+x*4;
+            if(v[0]!=231||v[1]!=101||v[2]!=17||v[3]!=255)color=false;
+        }
+        f.ctx->Unmap(read.get(),0);require(color,"Real-frame RGBA output mismatch.");
+        std::cout<<"Real-frame color and alpha passed.\n";
+    }
     double fraction=double(pass)/double(total);
     std::cout<<"Synthetic 8-pixel motion, midpoint interior accuracy: "<<pass<<"/"<<total
       <<" ("<<fraction*100<<"%)\n";

@@ -11,11 +11,10 @@ int2 bounded(int2 p) {
     return clamp(p, int2(0,0), int2(int(width)-1,int(height)-1));
 }
 float luminance(float3 c) { return dot(c, float3(0.2126,0.7152,0.0722)); }
-float cost(int2 origin, int2 d) {
+float cost(int2 origin, int2 d, int stride) {
     float err = 0;
     [unroll] for(int y=0;y<4;y++)
     [unroll] for(int x=0;x<4;x++) {
-        int stride=int(blockSize)/4;
         int2 p = origin + int2(x*stride+stride/2,y*stride+stride/2);
         float a = luminance(prevImage.Load(int3(bounded(p-d),0)).rgb);
         float b = luminance(nextImage.Load(int3(bounded(p+d),0)).rgb);
@@ -28,7 +27,7 @@ void Estimate(uint3 id : SV_DispatchThreadID) {
     if (id.x >= (width+blockSize-1)/blockSize || id.y >= (height+blockSize-1)/blockSize) return;
     int2 origin = int2(id.xy)*int(blockSize);
     int2 best = int2(0,0);
-    float residual = cost(origin,best);
+    float residual = cost(origin,best,int(blockSize)/4);
     float score = residual;
     // Fermi-oriented fast path: skip the search for essentially stationary blocks.
     if(quality==0 && residual<0.001){motionOut[id.xy]=float4(0,0,residual,1);return;}
@@ -37,27 +36,51 @@ void Estimate(uint3 id : SV_DispatchThreadID) {
     [loop] for(int dy=-radius;dy<=radius;dy+=step)
     [loop] for(int dx=-radius;dx<=radius;dx+=step) {
         int2 d = int2(dx,dy);
-        float r = cost(origin,d);
+        if(dx==0&&dy==0)continue; // already evaluated above
+        float r = cost(origin,d,int(blockSize)/4);
         float s = r + 0.0002 * float(abs(dx)+abs(dy));
         if (s < score) { score=s; residual=r; best=d; }
     }
     motionOut[id.xy] = float4(float2(best),residual,1.0);
 }
+// Fixed 32-pixel performance blocks, 32 threads/group (one NVIDIA warp).
+// Preserve the generic candidate order, residual and penalty; no quality relaxation.
+[numthreads(8,4,1)]
+void EstimateFast(uint3 id : SV_DispatchThreadID) {
+    if(id.x >= (width+31)/32 || id.y >= (height+31)/32)return;
+    int2 origin=int2(id.xy)*32;
+    int2 best=int2(0,0);
+    float residual=cost(origin,best,8);
+    float score=residual;
+    if(residual<0.001){motionOut[id.xy]=float4(0,0,residual,1);return;}
+    [loop] for(int dy=-8;dy<=8;dy+=4)
+    [loop] for(int dx=-8;dx<=8;dx+=4){
+        if(dx==0&&dy==0)continue;
+        int2 d=int2(dx,dy);
+        float r=cost(origin,d,8);
+        float candidate=r+0.0002*float(abs(dx)+abs(dy));
+        if(candidate<score){score=candidate;residual=r;best=d;}
+    }
+    motionOut[id.xy]=float4(float2(best),residual,1.0);
+}
 [numthreads(16,8,1)]
 void Interpolate(uint3 id : SV_DispatchThreadID) {
     if (id.x>=width || id.y>=height) return;
     int2 p=int2(id.xy);
-    float4 result=nextImage.Load(int3(p,0));
-    if (mode==1) {
-        float4 m=motionIn.Load(int3(p/int(blockSize),0));
-        if (m.z<0.12) {
+    [branch] if (mode==1) {
+        // Supported block sizes are 16 and 32. Avoid per-pixel integer division.
+        int2 blockId=(blockSize==32)?(p>>5):(p>>4);
+        float4 m=motionIn.Load(int3(blockId,0));
+        [branch] if (m.z<0.12) {
             int2 d=int2(m.xy);
             float4 a=prevImage.Load(int3(bounded(p-d),0));
             float4 b=nextImage.Load(int3(bounded(p+d),0));
-            result=lerp(a,b,0.5);
+            imageOut[id.xy]=float4(lerp(a,b,0.5).rgb,1.0);
+            return;
         }
     }
-    imageOut[id.xy]=float4(result.rgb,1.0);
+    // Real and low-confidence frames only need one input fetch.
+    imageOut[id.xy]=float4(nextImage.Load(int3(p,0)).rgb,1.0);
 }
 
 // Source GPU downsampling, before PCIe readback. Store BGRA bytes in an RGBA UAV.

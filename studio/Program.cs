@@ -102,7 +102,7 @@ internal sealed class Studio : Form
 
     public Studio(bool startTray)
     {
-        Text="SplitFrame Studio • Mirage v0.4.2";
+        Text="SplitFrame Studio • Mirage v0.4.4";
         Size=new Size(1180,790); MinimumSize=new Size(900,650); StartPosition=FormStartPosition.CenterScreen;
         BackColor=Bg;ForeColor=TextColor;Font=new Font("Segoe UI",10);
         Directory.CreateDirectory(root);LoadPrefs();
