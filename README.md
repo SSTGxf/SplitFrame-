@@ -1,4 +1,4 @@
-# SplitFrame Studio / Mirage v0.3 (experimental)
+# SplitFrame Studio / Mirage v0.3.1 (experimental)
 
 External dual-GPU frame interpolation without game modifications or injection. v0.2 was tested on RX 5700 XT + GTX 570 with 5 unique captures/s and 10 Present calls/s; the observed 262.6 ms capture-to-upload CPU wall time and 181.6 ms pair time motivated this update. These are not actual scanout FPS or input latency.
 
@@ -36,3 +36,6 @@ CLI: `--list`, `--self-test --source 0 --fg 1`, `--benchmark --source 0 --fg 1 -
 
 ## Validation limits
 CI verifies WARP motion, transfer, downsample color/order, benchmark, JavaScript bridge contract and Windows publication. It does not prove physical performance, scanout FPS, game compatibility, input passthrough or WebView2 rendering on the target PC. No claim of 40–48 FPS until measured. See docs/v0.3.md.
+
+## v0.3.1 recovery
+Studio hosts the approved HTML on a local virtual origin, requests software browser composition and requires a UI-ready handshake before replacing the recovery interface. Startup errors are recorded at %LOCALAPPDATA%\SplitFrame\ui-startup.log. Legacy DXGI presentation with VSync is now the Studio default; experimental flip/nonblocking presentation is opt-in. A sparse black-source diagnostic helps distinguish capture failures from presentation issues. These are defensive changes, not proof that the reported black screen is fixed on physical hardware.

@@ -32,6 +32,7 @@ public sealed class Profile
     public int TransferHeight {get;set;} = 720;
     public bool Overlay {get;set;}
     public bool Vsync {get;set;}
+    public bool ExperimentalPresent {get;set;}
     public bool Hud {get;set;}
     public bool Auto {get;set;}
     public override string ToString() => Name;
@@ -95,7 +96,7 @@ internal sealed class Studio : Form
 
     public Studio(bool startTray)
     {
-        Text="SplitFrame Studio • Mirage v0.3";
+        Text="SplitFrame Studio • Mirage v0.3.1";
         Size=new Size(1180,790); MinimumSize=new Size(900,650); StartPosition=FormStartPosition.CenterScreen;
         BackColor=Bg;ForeColor=TextColor;Font=new Font("Segoe UI",10);
         Directory.CreateDirectory(root);LoadPrefs();
@@ -122,35 +123,68 @@ internal sealed class Studio : Form
         timer.Tick+=(_,_)=>Tick();
         Shown+=async (_,_)=>{ShowPage("Dashboard");await RefreshHardware();RefreshWindows();await InitWeb();timer.Start();if(startTray){WindowState=FormWindowState.Minimized;Hide();}};
     }
+    const string StudioUri="https://splitframe.local/index.html";
+    void RecordUiFailure(string reason)
+    {
+        try{File.AppendAllText(Path.Combine(root,"ui-startup.log"),DateTime.Now.ToString("O")+" "+reason+Environment.NewLine);}catch{}
+        Append(reason);
+    }
+    void NativeFallback(string reason)
+    {
+        RecordUiFailure(reason);webReady=false;
+        if(web!=null){Controls.Remove(web);web.Dispose();web=null;}
+        foreach(Control c in Controls)c.Show();
+        ShowPage("Dashboard");
+        MessageBox.Show(this,reason+"\nThe basic recovery interface is available. Details: "+Path.Combine(root,"ui-startup.log"),
+            "SplitFrame UI recovery",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+    }
     async Task InitWeb()
     {
         try{
-            var env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(root,"WebView"));
+            // The legacy display adapter can be incompatible with Chromium GPU composition.
+            // This disables GPU acceleration only for Studio's browser process, not Mirage.
+            var options=new CoreWebView2EnvironmentOptions("--disable-gpu");
+            var env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(root,"WebView-v03-recovery"),options);
             web=new WebView2{Dock=DockStyle.Fill,DefaultBackgroundColor=Bg};
             Controls.Add(web);web.BringToFront();
             await web.EnsureCoreWebView2Async(env);
             var core=web.CoreWebView2;
             core.Settings.AreDevToolsEnabled=false;core.Settings.AreDefaultContextMenusEnabled=false;
             core.Settings.AreHostObjectsAllowed=false;core.Settings.IsStatusBarEnabled=false;
-            bool initial=true;
-            core.NavigationStarting+=(_,e)=>{if(!initial||e.Uri!="about:blank")e.Cancel=true;};
+            // Use a stable local origin instead of NavigateToString/about:blank filtering.
+            string assets=Path.Combine(root,"Studio-v031");
+            Directory.CreateDirectory(assets);
+            using(var stream=typeof(Studio).Assembly.GetManifestResourceStream("SplitFrameStudio.Studio.html")??throw new InvalidOperationException("Missing approved UI resource."))
+            using(var output=File.Create(Path.Combine(assets,"index.html")))stream.CopyTo(output);
+            core.SetVirtualHostNameToFolderMapping("splitframe.local",assets,CoreWebView2HostResourceAccessKind.Deny);
+            var handshake=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            core.NavigationStarting+=(_,e)=>{if(e.Uri!=StudioUri)e.Cancel=true;};
             core.NewWindowRequested+=(_,e)=>e.Handled=true;
-            core.NavigationCompleted+=(_,e)=>{initial=false;if(!e.IsSuccess)Append("Web UI navigation failed.");};
-            core.WebMessageReceived+=async (_,e)=>{
-                if(e.Source!="about:blank")return;
-                try{using var j=JsonDocument.Parse(e.WebMessageAsJson);await WebAction(j.RootElement);}
-                catch(Exception ex){WebToast(ex.Message);}
-                PushWeb(true);
+            core.NavigationCompleted+=(_,e)=>{if(!e.IsSuccess)handshake.TrySetException(new InvalidOperationException("Local UI navigation failed: "+e.WebErrorStatus));};
+            core.ProcessFailed+=(_,e)=>{
+                string msg="WebView2 process failed: "+e.ProcessFailedKind;
+                if(!handshake.Task.IsCompleted)handshake.TrySetException(new InvalidOperationException(msg));
+                else if(!closing&&IsHandleCreated)BeginInvoke(new Action(()=>{if(web!=null)NativeFallback(msg);}));
             };
-            using var stream=typeof(Studio).Assembly.GetManifestResourceStream("SplitFrameStudio.Studio.html")??throw new InvalidOperationException("Missing approved UI resource.");
-            using var reader=new StreamReader(stream);
-            core.NavigateToString(reader.ReadToEnd());
+            core.WebMessageReceived+=async (_,e)=>{
+                if(!string.Equals(e.Source,StudioUri,StringComparison.OrdinalIgnoreCase))return;
+                try{
+                    using var j=JsonDocument.Parse(e.WebMessageAsJson);
+                    string? action=j.RootElement.GetProperty("action").GetString();
+                    if(action=="uiError"){handshake.TrySetException(new InvalidOperationException(j.RootElement.GetProperty("message").GetString()));return;}
+                    await WebAction(j.RootElement);
+                    if(action=="ready")handshake.TrySetResult(true);
+                    PushWeb(true);
+                }catch(Exception ex){if(!handshake.Task.IsCompleted)handshake.TrySetException(ex);else WebToast(ex.Message);}
+            };
+            core.Navigate(StudioUri);
+            await handshake.Task.WaitAsync(TimeSpan.FromSeconds(12));
+            // Do not hide the native controls until the approved UI has rendered and sent ready.
             foreach(Control c in Controls)if(c!=web)c.Hide();
             sourceBox=fgBox=windowBox=qualityBox=outputBox=null;games=null;nameBox=exeBox=hardwareText=null;capBox=null;fullBox=autoProfile=null;startButton=null;
-        }catch(Exception e){
-            web?.Dispose();web=null;
-            MessageBox.Show("WebView2 UI unavailable; using basic native fallback. Install Microsoft Edge WebView2 Runtime if needed.\n"+e.Message);
-        }
+            web.BringToFront();
+            RecordUiFailure("Approved HTML UI ready; WebView2 software composition enabled.");
+        }catch(Exception e){NativeFallback("Approved HTML UI could not start: "+e.Message);}
     }
     void WebToast(string message)
     {
@@ -252,6 +286,7 @@ internal sealed class Studio : Form
                             case "mode":p.Fullscreen=n==1;p.Overlay=n==2;break;
                             case "output":p.Output=v;break;
                             case "vsync":p.Vsync=on;break;
+                            case "experimentalPresent":p.ExperimentalPresent=on;break;
                             case "hud":p.Hud=on;break;
                             case "profileAuto":p.Auto=on;break;
                         }break;
@@ -502,7 +537,7 @@ internal sealed class Studio : Form
     {
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
-        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(p.Vsync)args.Add("--vsync");if(p.Hud)args.Add("--hud");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
+        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
         targetPid=w.Pid;manualProfile=new Profile{Name=p.Name};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";
         csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height,wgc_arrivals_fps,source_ready_fps");
         try{

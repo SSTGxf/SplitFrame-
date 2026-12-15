@@ -411,7 +411,7 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
 struct Options {
     bool list=false,test=false,warp=false,automatic=false,fullscreen=false,sameMonitor=false;
     int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720;
-    bool overlay=false,vsync=false,hud=false;
+    bool overlay=false,vsync=false,hud=false,legacyPresent=false;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent;
 };
@@ -430,6 +430,7 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--overlay")o.overlay=true;
         else if(a==L"--hud")o.hud=true;
         else if(a==L"--vsync")o.vsync=true;
+        else if(a==L"--legacy-present")o.legacyPresent=true;
         else if(a==L"--output")o.output=value();
         else if(a==L"--stop-event")o.stopEvent=value();
         else if(a==L"--benchmark")o.benchmark=true;
@@ -673,14 +674,14 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     d.OutputWindow=dest;d.Windowed=TRUE;d.SwapEffect=DXGI_SWAP_EFFECT_DISCARD;
     com_ptr<IDXGISwapChain> swap;
     com_ptr<IDXGIFactory2> factory2;
-    if(SUCCEEDED(fact->QueryInterface(__uuidof(IDXGIFactory2),factory2.put_void()))){
+    if(!opt.legacyPresent&&SUCCEEDED(fact->QueryInterface(__uuidof(IDXGIFactory2),factory2.put_void()))){
         DXGI_SWAP_CHAIN_DESC1 f{};f.Width=w;f.Height=h;f.Format=d.BufferDesc.Format;f.SampleDesc.Count=1;f.BufferUsage=d.BufferUsage;f.BufferCount=2;f.Scaling=DXGI_SCALING_STRETCH;f.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;f.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
         com_ptr<IDXGISwapChain1> flip;if(SUCCEEDED(factory2->CreateSwapChainForHwnd(fg.dev.get(),dest,&f,nullptr,nullptr,flip.put())))swap=flip.as<IDXGISwapChain>();
     }
     bool flipModel=bool(swap);
     if(!swap)check_hresult(fact->CreateSwapChain(fg.dev.get(),&d,swap.put()));
     std::cout<<(flipModel?"PRESENT flip-sequential":"PRESENT legacy-discard")<<std::endl;
-    auto dxgiDev=fg.dev.as<IDXGIDevice1>();dxgiDev->SetMaximumFrameLatency(1);
+    auto dxgiDev=fg.dev.as<IDXGIDevice1>();dxgiDev->SetMaximumFrameLatency(opt.legacyPresent?2:1);
     check_hresult(fact->MakeWindowAssociation(dest,DXGI_MWA_NO_ALT_ENTER));
     DriverSensor sourceSensor(srcAdapter.desc),fgSensor(a.desc);
     CaptureProducer producer(source,item,src,opt.base,chosenHeight);
@@ -689,7 +690,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     int next=0;bool first=true;
     unsigned captured=0,presents=0,dropped=0,generated=0,duplicates=0,cuts=0,gpuCount=0,overBudget=0;
     double transfer=0,pair=0,bytes=0,gpuMs=0,cadence=ms(interval),readbackMs=0,copyMs=0,uploadMs=0,presentMs=0,queueMs=0;
-    unsigned presentDrops=0,attempts=0,poor=0,good=0;
+    unsigned presentDrops=0,attempts=0,poor=0,good=0,blackSamples=0;
     bool paused=false,keyWasDown=false;
     RECT lastOverlay{};auto trackAt=Clock::now()-1s;
     GpuTimer gpuTimer(fg);std::vector<uint8_t> prior;
@@ -725,6 +726,9 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         if(!frame&&producer.done())break;
         if(!frame&&now-lastReal>10s)throw std::runtime_error("No new source frames for 10 seconds.");
         if(frame){
+            bool black=!frame->fingerprint.empty()&&std::all_of(frame->fingerprint.begin(),frame->fingerprint.end(),[](uint8_t x){return x<=2;});
+            if(black){if(++blackSamples==1)std::cout<<"CAPTURE WARNING: source sample is black; check target window, capture support and visibility."<<std::endl;}
+            else blackSamples=0;
             if(frame->w!=w||frame->h!=h){
                 w=frame->w;h=frame->h;
                 fg.ctx->ClearState();p.reset();
