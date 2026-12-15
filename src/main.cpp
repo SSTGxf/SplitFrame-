@@ -850,6 +850,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     HWND dest=preview(opt,a,src,UINT(size.Width),UINT(size.Height));
     report_output_route(dest,a);auto outputMonitor=MonitorFromWindow(dest,MONITOR_DEFAULTTONEAREST);
     Hud hud(opt.hud,opt.hudScale,opt.hudOpacity,opt.hudCorner,srcAdapter.desc.Description,a.desc.Description,pci_link(srcAdapter.desc,false),pci_link(a.desc,false));
+    // Wait handle outlives the worker on normal and exceptional exits.
+    struct WaitHandle{HANDLE h=nullptr;~WaitHandle(){if(h)CloseHandle(h);}} capacity;
     std::unique_ptr<FrameDelivery> delivery;
     if(!opt.serialDelivery){
         try{delivery=std::make_unique<FrameDelivery>(fg,make_gpu(a.ptr.get(),false),opt,w,h);}
@@ -875,7 +877,6 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     }
     bool flipModel=bool(swap);
     if(!swap)check_hresult(fact->CreateSwapChain(outputGpu.dev.get(),&d,swap.put()));
-    struct WaitHandle{HANDLE h=nullptr;~WaitHandle(){if(h)CloseHandle(h);}} capacity;
     if(swapFlags){
         auto sc2=swap.try_as<IDXGISwapChain2>();
         if(sc2&&SUCCEEDED(sc2->SetMaximumFrameLatency(1)))capacity.h=sc2->GetFrameLatencyWaitableObject();
@@ -942,7 +943,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     if(!opt.tracePath.empty()){
         auto path=std::filesystem::path(opt.tracePath);path+=L".metrics.csv";
         metricsFile.open(path,std::ios::out|std::ios::trunc);
-        if(metricsFile.is_open())metricsFile<<"elapsed_s,captured_fps,midpoint_present_fps,present_accepted_fps,skipped,probable_duplicates,cuts,capture_to_upload_ms,pair_wall_ms,payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_budget_pct,fg_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,width,height,wgc_arrivals_fps,source_ready_fps,source_submit_ms,backbuffer_copy_call_ms,midpoint_cpu_submit_ms,real_cpu_submit_ms,gpu_timer_samples,gpu_timer_missed,gpu_timer_failed,gpu_timer_disjoint,gpu_timer_pending,completion_pending,staging_full,staging_superseded,real_accepted,midpoint_accepted,real_abandoned,skip_capacity,skip_repeat,blocking_present,delivery_worker,delivery_queue_full,delivery_stale_midpoints,delivery_pair_age_ms,delivery_publish_ms,delivery_gpu_wait_ms\n";
+        if(metricsFile.is_open())metricsFile<<"elapsed_s,captured_fps,midpoint_present_fps,present_accepted_fps,skipped,probable_duplicates,cuts,capture_to_upload_ms,pair_wall_ms,payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_budget_pct,fg_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,width,height,wgc_arrivals_fps,source_ready_fps,source_submit_ms,backbuffer_copy_call_ms,midpoint_cpu_submit_ms,real_cpu_submit_ms,gpu_timer_samples,gpu_timer_missed,gpu_timer_failed,gpu_timer_disjoint,gpu_timer_pending,completion_pending,staging_full,staging_superseded,real_accepted,midpoint_accepted,real_abandoned,skip_capacity,skip_repeat,blocking_present,delivery_worker,delivery_queue_full,delivery_stale_midpoints,delivery_pair_age_ms,delivery_publish_ms,delivery_gpu_wait_ms,delivery_present_inflight_ms,delivery_slots_busy\n";
         else std::cout<<"WARNING: persistent metrics unavailable."<<std::endl;
     }
     struct ContentProbe {
@@ -1185,7 +1186,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto avg=[](double sum,unsigned count){return count?sum/count:-1.0;};
             if(metricsFile.is_open()){
                 metricsFile<<ms(end-start)/1000.0<<','<<metric.str()<<','<<avg(sourceSubmitMs,captured)<<','<<avg(backCopyMs,attempts)<<','<<avg(midpointCpuMs,fgAttempts)<<','<<avg(realCpuMs,realDispatches)
-                    <<','<<gpuCount<<','<<gpuTimer.missed<<','<<gpuTimer.failed<<','<<gpuTimer.disjointCount<<','<<gpuTimer.pending_count()<<','<<completions.size()<<','<<full<<','<<stale<<','<<realAccepted<<','<<generated<<','<<realAbandoned<<','<<skipCapacity<<','<<skipRepeat<<','<<(forceBlocking?1:0)<<','<<(delivery?1:0)<<','<<deliveryFull<<','<<deliveryStats.stale<<','<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<','<<avg(deliveryPublishMs,deliveryPublished)<<','<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<'\n';
+                    <<','<<gpuCount<<','<<gpuTimer.missed<<','<<gpuTimer.failed<<','<<gpuTimer.disjointCount<<','<<gpuTimer.pending_count()<<','<<completions.size()<<','<<full<<','<<stale<<','<<realAccepted<<','<<generated<<','<<realAbandoned<<','<<skipCapacity<<','<<skipRepeat<<','<<(forceBlocking?1:0)<<','<<(delivery?1:0)<<','<<deliveryFull<<','<<deliveryStats.stale<<','<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<','<<avg(deliveryPublishMs,deliveryPublished)<<','<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<','<<(delivery?delivery->inflight_ms():0.0)<<','<<(delivery?delivery->busy_slots():0)<<'\n';
                 metricsFile.flush();
             }
             std::cout<<std::fixed<<std::setprecision(2)<<"PIPELINE wgcFps="<<arrivals/seconds<<" readyFps="<<ready/seconds<<" captureFps="<<captured/seconds
@@ -1193,7 +1194,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 <<" handoffMs="<<avg(queueMs,captured)<<" midpointCpuMs="<<avg(midpointCpuMs,fgAttempts)<<" realCpuMs="<<avg(realCpuMs,realDispatches)<<" gpuMs="<<avg(gpuMs,gpuCount)
                 <<" backCopyMs="<<avg(backCopyMs,attempts)<<" presentMs="<<avg(presentMs,attempts)<<" pairMs="<<avg(pair,pairCount)
                 <<" gpuSamples="<<gpuCount<<" gpuMissed="<<gpuTimer.missed<<" gpuFailed="<<gpuTimer.failed<<" gpuDisjoint="<<gpuTimer.disjointCount<<" gpuPending="<<gpuTimer.pending_count()<<" completionPending="<<completions.size()<<std::endl;
-            if(delivery)std::cout<<"DELIVERY STATUS queueFullPolls="<<deliveryFull<<" published="<<deliveryPublished<<" workerPairs="<<deliveryStats.pairs<<" staleMidpoints="<<deliveryStats.stale<<" pairAgeMs="<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<" publishMs="<<avg(deliveryPublishMs,deliveryPublished)<<" outputFenceMs="<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<std::endl;
+            if(delivery)std::cout<<"DELIVERY STATUS queueFullPolls="<<deliveryFull<<" published="<<deliveryPublished<<" workerPairs="<<deliveryStats.pairs<<" staleMidpoints="<<deliveryStats.stale<<" pairAgeMs="<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<" publishMs="<<avg(deliveryPublishMs,deliveryPublished)<<" outputFenceMs="<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<" presentInFlightMs="<<delivery->inflight_ms()<<" busySlots="<<delivery->busy_slots()<<std::endl;
             deliveryFull=deliveryPublished=0;deliveryPublishMs=0;
             gpuTimer.missed=gpuTimer.failed=gpuTimer.disjointCount=0;
             sourceSubmitMs=backCopyMs=midpointCpuMs=realCpuMs=0;realDispatches=0;
@@ -1335,6 +1336,7 @@ int wmain(int argc,wchar_t** argv) {
         auto opt=parse(argc,argv);auto all=adapters();
         if(opt.list||(!opt.test&&!opt.benchmark&&!opt.scaleTest&&!opt.fabricBenchmark&&!opt.deliveryTest&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
         if(opt.warp) {
+            require(!opt.deliveryTest,"Shared delivery test requires physical hardware; WARP is not a shared-resource compatibility gate.");
             std::cout<<"WARP synthetic test: no physical hardware validation.\n";
             auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
         }

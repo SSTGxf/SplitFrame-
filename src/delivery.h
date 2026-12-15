@@ -45,6 +45,7 @@ class FrameDelivery {
     UINT flags=0,swapW=0,swapH=0;
     HANDLE capacity=nullptr; // borrowed, stays alive until shutdown
     std::atomic_uint64_t ids{0},epoch{0};
+    std::atomic_int64_t presentStarted{0};
     std::atomic_bool visible{true},done{true};
     std::mutex mutex;
     DeliveryStats stats;
@@ -52,6 +53,7 @@ class FrameDelivery {
     std::jthread worker;
     bool stopping(std::stop_token token)const{return token.stop_requested();}
     static int64_t qpc(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
+    static int64_t monotonic_us(){return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();}
     void merge(DeliveryStats const& x){
         std::lock_guard lock(mutex);
         stats.accepted+=x.accepted;stats.midpoints+=x.midpoints;stats.real+=x.real;stats.rejected+=x.rejected;
@@ -94,7 +96,7 @@ class FrameDelivery {
                 // Copy metadata before releasing ownership; the producer can reuse the slot immediately.
                 UINT w=s.shared.w,h=s.shared.h;
                 auto source=s.source,midpoint=s.midpoint,pairEpoch=s.epoch;
-                bool repeat=s.repeat,marker=s.marker;auto half=s.halfUs;auto captured=s.capture;
+                bool repeat=s.repeat,marker=s.marker;auto half=s.halfUs;auto captured=s.capture;auto published=s.published;
                 auto valid=[&](){return visible.load()&&epoch.load()==pairEpoch&&!stop.stop_requested();};
                 if(!valid()){
                     check_hresult(s.shared.reader->ReleaseSync(0));s.state.store(0,std::memory_order_release);
@@ -121,8 +123,9 @@ class FrameDelivery {
                     auto before=Clock::now();d.copyMs+=ms(before-started);++d.attempts;
                     auto qb=qpc();
                     UINT sync=opt.vsync&&!opt.fastLegacy?1u:0u;
+                    presentStarted=monotonic_us();
                     HRESULT hr=swap->Present(sync,blocking?0:DXGI_PRESENT_DO_NOT_WAIT);
-                    auto qe=qpc();d.presentMs+=ms(Clock::now()-before);
+                    presentStarted=0;auto qe=qpc();d.presentMs+=ms(Clock::now()-before);
                     if(trace.is_open()&&id<=1000000){trace<<GetCurrentProcessId()<<','<<id<<','<<source<<','<<(mid?"midpoint":repeat?"repeat":"real")<<','<<qb<<','<<qe<<','<<(hr==S_OK?1:0)<<','<<static_cast<long>(hr)<<','<<(marker?1:0)<<'\n';trace.flush();}
                     if(!blocking&&(hr==DXGI_ERROR_INVALID_CALL||hr==DXGI_ERROR_UNSUPPORTED||hr==E_INVALIDARG)){
                         blocking=true;std::cout<<"DELIVERY: nonblocking Present unsupported, worker uses blocking compatibility."<<std::endl;
@@ -131,11 +134,13 @@ class FrameDelivery {
                     ++d.rejected;if(!mid)++d.realRejected;return false;
                 };
                 auto capacity_ready=[&](){return !capacity||WaitForSingleObject(capacity,0)==WAIT_OBJECT_0;};
-                // Old midpoint frames are not allowed to delay the newest available real image.
-                // Capture latency may already be large; use handoff age rather than capture age here.
+                // A normally queued pair is not stale merely because another is ready.
+                // Only drop a midpoint after it has waited a full source cadence (minimum 100 ms)
+                // AND a newer pair is queued. Preserve chronology and don't starve FG at steady load.
                 bool newer=false;for(auto const& slot:slots)if(slot.state.load(std::memory_order_acquire)==2)newer=true;
                 auto start=Clock::now();bool midAccepted=false;
-                if(midpoint&&valid()&&!newer&&capacity_ready())midAccepted=attempt(true,midpoint);
+                bool stale=delivery_midpoint_stale(newer,ms(start-published),double(half)/1000.0);
+                if(midpoint&&valid()&&!stale&&capacity_ready())midAccepted=attempt(true,midpoint);
                 else if(midpoint)++d.stale;
                 if(midAccepted){
                     auto due=start+std::chrono::microseconds(half);
@@ -150,6 +155,9 @@ class FrameDelivery {
                     }
                     std::this_thread::sleep_for(2ms);
                 }
+                // Capacity handle can fail to signal on an older driver; attempt once
+                // at the deadline if no real attempt was made, rather than silently dropping it.
+                if(!realAccepted&&count==0&&valid())realAccepted=attempt(false,allocate_id());
                 if(!realAccepted)++d.abandoned;
                 if(fence){output.ctx->End(fence.get());fenceAt=Clock::now();fencePending=true;}
                 output.ctx->Flush();d.blocking=blocking;merge(d);
@@ -173,6 +181,8 @@ public:
     ~FrameDelivery(){shutdown();}
     Gpu const& output_gpu()const{return output;}
     uint64_t allocate_id(){return ++ids;}
+    double inflight_ms()const{auto t=presentStarted.load();return t?double(std::max<int64_t>(0,monotonic_us()-t))/1000.0:0.0;}
+    unsigned busy_slots()const{unsigned n=0;for(auto const& s:slots)if(s.state.load()!=0)++n;return n;}
     void start(com_ptr<IDXGISwapChain> chain,UINT f,HANDLE c){swap=std::move(chain);flags=f;capacity=c;done=false;worker=std::jthread([this](std::stop_token token){run(token);});}
     int reserve(){
         for(int i=0;i<static_cast<int>(slots.size());++i){int free=0;if(slots[i].state.compare_exchange_strong(free,1))return i;}

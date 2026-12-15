@@ -76,3 +76,11 @@ constexpr bool admission_test(){
     return a.spacing(16)==16;
 }
 static_assert(admission_test());
+
+// Avoid starving midpoints just because a healthy producer is ahead by one pair.
+constexpr bool delivery_midpoint_stale(bool newer,double ageMs,double halfMs){
+    return newer&&ageMs>=(2*halfMs>100.0?2*halfMs:100.0);
+}
+static_assert(!delivery_midpoint_stale(true,30,16));
+static_assert(!delivery_midpoint_stale(false,300,16));
+static_assert(delivery_midpoint_stale(true,101,16));
