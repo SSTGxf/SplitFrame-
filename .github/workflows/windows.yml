@@ -21,6 +21,25 @@ jobs:
         run: cmake --build build --config Release
       - name: Synthetic motion and transfer tests (WARP only)
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Compare 2x and 3x synthetic compute workload (WARP only)
+        shell: pwsh
+        run: |
+          $results = @()
+          foreach ($multiplier in @(2,3)) {
+            for ($sample = 0; $sample -lt 4; $sample++) {
+              $lines = & build/Release/Mirage.exe --benchmark --warp --width 960 --height 540 --quality 0 --multiplier $multiplier
+              if ($LASTEXITCODE -ne 0) { throw "Multiplier benchmark failed: $multiplier" }
+              $bench = $lines | Where-Object { $_ -match '^BENCH ' } | Select-Object -Last 1
+              if (!$bench) { throw "Missing BENCH output: $multiplier" }
+              $v = ($bench -replace '^BENCH ','').Split(',')
+              if ($v.Count -ne 5) { throw "Invalid BENCH fields" }
+              if ($sample -gt 0) {
+                $results += [PSCustomObject]@{ multiplier=$multiplier; sample=$sample; width=$v[0]; height=$v[1]; upload_ms=$v[2]; compute_readback_wall_ms=$v[3]; payload_MBps=$v[4]; backend='WARP' }
+              }
+              Write-Host $bench
+            }
+          }
+          $results | Export-Csv -NoTypeInformation multiplier-benchmark.csv
       - name: Validate Studio UI and message bridge contract
         run: node studio/test-ui.cjs
       - name: Test independent display evidence parser
@@ -38,6 +57,7 @@ jobs:
           Copy-Item build/Release/Mirage.exe out/
           Copy-Item build/Release/MirageTestSource.exe out/
           Copy-Item README.md out/
+          Copy-Item multiplier-benchmark.csv out/
           Copy-Item PresentMon.exe out/
           Copy-Item third_party/PresentMon-LICENSE.txt out/
           (Get-FileHash out/*.exe -Algorithm SHA256 | Format-Table -AutoSize | Out-String) | Set-Content out/SHA256.txt

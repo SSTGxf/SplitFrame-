@@ -140,7 +140,10 @@ class FrameDelivery {
                 // Prefetch one complete atlas into a free private texture even while another
                 // packet is waiting for its next per-frame deadline.
                 bool frameDue=false;
-                for(auto const& packet:packets)if(packet.active&&Clock::now()+2ms>=packet.due)frameDue=true;
+                for(auto const& packet:packets)if(packet.active){
+                    auto refreshGap=std::chrono::microseconds(opt.vsync&&!opt.fastLegacy?static_cast<int64_t>(refreshMs*1000.0):1000);
+                    if(Clock::now()+2ms>=std::max(packet.due,lastAccepted+refreshGap))frameDue=true;
+                }
                 if(freeBuffer>=0&&selected>=0&&!frameDue){
                     auto& slot=slots[selected];
                     if(acquire_pair(slot.shared.reader.get(),1)){
@@ -312,13 +315,18 @@ static int delivery_test(Gpu const& producer,Gpu const& output){
 static int output_buffer_test(Gpu const& g){
     constexpr UINT w=64,h=32;
     std::array<DeliveryOutputBuffer,2> buffers;
-    auto read=texture(g,w,h*2,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
-    std::vector<uint8_t> pixels(size_t(w)*h*2*4);
-    for(auto& b:buffers){b.init(g);b.prepare(g,w,h);}
+    for(auto& b:buffers)b.init(g);
+    for(UINT planes:{2u,3u,2u}){
+    auto read=texture(g,w,h*planes,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
+    std::vector<uint8_t> pixels(size_t(w)*h*planes*4);
+    for(auto& b:buffers)b.prepare(g,w,h,planes);
     for(unsigned cycle=0;cycle<4;++cycle){
         for(unsigned i=0;i<buffers.size();++i){
             auto& b=buffers[i];require(!b.pending,"Output buffer still pending before new submission.");
-            std::fill(pixels.begin(),pixels.end(),static_cast<uint8_t>(cycle*31+i*71));
+            for(UINT plane=0;plane<planes;++plane){
+                auto begin=pixels.begin()+size_t(plane)*w*h*4;
+                std::fill(begin,begin+size_t(w)*h*4,static_cast<uint8_t>(cycle*31+i*71+plane*23));
+            }
             g.ctx->UpdateSubresource(b.image.get(),0,nullptr,pixels.data(),w*4,0);b.submit(g);
             require(b.pending,"Output fence failed to mark buffer pending.");
         }
@@ -331,11 +339,12 @@ static int output_buffer_test(Gpu const& g){
             require(!b.pending,"Output fence timeout.");
             g.ctx->CopyResource(read.get(),b.image.get());
             D3D11_MAPPED_SUBRESOURCE map{};check_hresult(g.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&map));
-            bool match=true;auto expected=static_cast<uint8_t>(cycle*31+i*71);
-            for(UINT y=0;y<h*2;++y)for(UINT x=0;x<w*4;++x)
-                if(static_cast<const uint8_t*>(map.pData)[size_t(y)*map.RowPitch+x]!=expected)match=false;
+            bool match=true;
+            for(UINT y=0;y<h*planes;++y)for(UINT x=0;x<w*4;++x)
+                if(static_cast<const uint8_t*>(map.pData)[size_t(y)*map.RowPitch+x]!=static_cast<uint8_t>(cycle*31+i*71+(y/h)*23))match=false;
             g.ctx->Unmap(read.get(),0);require(match,"Rotating output texture data mismatch.");
         }
     }
-    std::cout<<"OUTPUT BUFFER TEST: two independently fenced buffers, four rotations, all payloads verified.\n";return 0;
+    }
+    std::cout<<"OUTPUT BUFFER TEST: independent fences, two/three/two-plane reallocation and distinct plane payloads verified.\n";return 0;
 }

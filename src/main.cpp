@@ -1264,7 +1264,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto arrivals=producer.get_arrivals(),ready=producer.get_ready();
             if(delivery&&(opt.multiplier==0||opt.enhance==2)){
                 double captureRate=captured/seconds;
-                bool pressure=deliveryFull>0||deliveryStats.abandoned||deliveryStats.capacitySkips||deliveryStats.bufferStalls||deliveryStats.stale||presentDrops||full;
+                bool pressure=deliveryFull>std::max(5u,captured)||deliveryStats.abandoned||deliveryStats.capacitySkips||deliveryStats.bufferStallMs>cadence||deliveryStats.stale||presentDrops||full;
                 bool headroom=gpuCount>0&&gpuMs/gpuCount<cadence*0.12&&captured>=3&&realAccepted>=captured*0.8;
                 bool fits=opt.multiplier!=0||triple_fits(captureRate,delivery->refresh_hz());
                 work.update(pressure,headroom,fits);
