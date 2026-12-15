@@ -32,6 +32,7 @@ public sealed class Profile
     public int TransferHeight {get;set;} = 720;
     public bool Overlay {get;set;}
     public bool Vsync {get;set;}
+    public bool Hud {get;set;}
     public bool Auto {get;set;}
     public override string ToString() => Name;
 }
@@ -247,10 +248,11 @@ internal sealed class Studio : Form
                             case "fg":if(v==""||adapters.Any(a=>a.Identity==v)){p.FG=v;p.Output="";}break;
                             case "quality":p.Quality=Math.Clamp(n,0,2);break;
                             case "cap":p.Cap=Math.Clamp(n,10,60);break;
-                            case "transferHeight":if(n==0||n==540||n==720||n==1080)p.TransferHeight=n;break;
+                            case "transferHeight":if(n==-1||n==0||n==540||n==720||n==1080)p.TransferHeight=n;break;
                             case "mode":p.Fullscreen=n==1;p.Overlay=n==2;break;
                             case "output":p.Output=v;break;
                             case "vsync":p.Vsync=on;break;
+                            case "hud":p.Hud=on;break;
                             case "profileAuto":p.Auto=on;break;
                         }break;
                 }SavePrefs();break;
@@ -500,7 +502,7 @@ internal sealed class Studio : Form
     {
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
-        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(p.Vsync)args.Add("--vsync");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
+        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(p.Vsync)args.Add("--vsync");if(p.Hud)args.Add("--hud");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
         targetPid=w.Pid;manualProfile=p;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";
         csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height");
         try{

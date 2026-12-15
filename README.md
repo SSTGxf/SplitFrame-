@@ -1,38 +1,38 @@
-# SplitFrame Studio / Mirage v0.2 (experimental)
+# SplitFrame Studio / Mirage v0.3 (experimental)
 
-External, cross-vendor frame generation with a separate Direct3D 11 GPU. No game modifications, injection, Tensor cores or custom driver. **Not a hardware-qualified release.**
+External dual-GPU frame interpolation without game modifications or injection. v0.2 was tested on RX 5700 XT + GTX 570 with 5 unique captures/s and 10 Present calls/s; the observed 262.6 ms capture-to-upload CPU wall time and 181.6 ms pair time motivated this update. These are not actual scanout FPS or input latency.
 
 ## Run
+Download the successful Windows Actions artifact, extract the entire folder, and run `SplitFrameStudio.exe` (keep `Mirage.exe` alongside it). The original approved HTML/CSS interface is now hosted in WebView2 with live native controls and telemetry. The Microsoft Edge WebView2 Runtime is required for the full interface; a native fallback is retained. Windows 10 2004+ / Windows 11, compatible DX11 drivers.
 
-Download the successful Windows Actions artifact, extract the complete folder, and run `SplitFrameStudio.exe`. Keep `Mirage.exe` beside it. Windows 10 2004+ or Windows 11 with compatible graphics drivers. Offline operation.
+1. Games: add the real Azimuth executable or select a detected running window.
+2. Frame Generation: RX 5700 XT source, GTX 570 FG, Performance, 720p transfer, 30 FPS capture cap; try 540p if slow. Start with separate FG-connected display or windowed preview. VSync is optional; nonblocking Present is default.
+3. Hardware: run physical compatibility test; benchmark or compare both GPU roles. Synthetic role/preset recommendations do not establish that a game can run on Fermi.
+4. Launch FH2 in borderless/windowed SDR; Dashboard → Enable FG. Optional performance overlay. Ctrl+F10 toggles interpolation (real-frame presentation continues); F12 stops Mirage.
+5. Export session CSV. Compare game-native FPS separately with FG off/on; use external presentation timing and visually inspect for artifacts.
 
-1. Open Games, add your actual game/emulator executable, and select the profile.
-2. Open Frame Generation, choose the source and FG GPU, choose a motion preset, save configuration. Start with Performance.
-3. Hardware → GPU compatibility test, then benchmark 720p.
-4. Start your game in borderless/windowed SDR. Dashboard → Start frame generation. A separate preview window presents the real and interpolated frames. Prefer a second monitor connected to the FG card; full-screen preview is only permitted on a separate attached FG output.
-5. F12 or Stop Mirage ends capture. Auto-start is opt-in globally and per profile. Settings and profiles are stored in %LOCALAPPDATA%\SplitFrame. Export CSV on Dashboard.
+## v0.3 implementation
+- GPU downsampling on source before staging readback (540/720/1080/native, optional adaptive height). Aspect ratio preserved. Display stretches the lower-resolution result; no native-detail reconstruction.
+- Reusable CPU frame buffers, three-slot source staging and two-packet newest-wins handoff, independent capture/presentation threads.
+- Flip-sequential swap chain with legacy-discard fallback; optional nonblocking Present, drop accounting and pacing without additional half-frame sleep after blocking VSync.
+- Timing: readback-ready wall time, CPU copy, handoff queue, upload call, GPU interpolation timestamps, Present call, actual transfer dimensions. The timing breakdown is approximate; copy readiness includes queueing.
+- Experimental same-window topmost preview with no activation, best-effort hit-test passthrough, foreground tracking and capture exclusion. **Mouse passthrough across processes, occlusion behavior, input latency and same-monitor scanout remain unqualified.** No input forwarding/injection. If it interferes with gameplay, F12 and return to separate display.
+- Driver sensors and PCIe PnP snapshots when supported, process VRAM budget guard, game profiles and tray, genuine hardware tests and CSV export.
+- Restored approved HTML/CSS, real host bridge, no simulated data, clear stale metrics when stopped.
 
-UI features: five pages, actual DXGI enumeration, source/FG assignment, executable profiles, running-window selection, launch, start/stop, opt-in process matching, tray, optional Windows startup, real engine telemetry and diagnostic logs. Adapter identity uses DXGI description/vendor/device, not a permanent PCIe location; identical GPUs need additional disambiguation. PCIe current/max PnP link snapshots are reported when uniquely matched and available; optional read-only NVAPI/ADL driver temperature/utilization sensors (unavailable when driver or adapter mapping does not support them).
-
-## Build from source
-
-Visual Studio 2022 Desktop C++ workload, recent Windows SDK with C++/WinRT, CMake, .NET 8 SDK.
+## Build
+Visual Studio 2022 C++ Desktop workload, recent Windows SDK, CMake, .NET 8 SDK, Node.js for UI smoke test.
 
 ```powershell
 cmake -S . -B build -A x64
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
+node studio/test-ui.cjs
 dotnet publish studio/SplitFrameStudio.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o out
 Copy-Item build/Release/Mirage.exe out/
-.\out\SplitFrameStudio.exe
 ```
 
-CLI: `Mirage.exe --list`, `--self-test --source 0 --fg 1`, `--benchmark --source 0 --fg 1 --width 1280 --height 720`, `--window "Forza" --source 0 --fg 1 --quality 0 --base-fps 60`. Use actual adapter indices. `--warp` is diagnostic only.
+CLI: `--list`, `--self-test --source 0 --fg 1`, `--benchmark --source 0 --fg 1 --width 1280 --height 720`, `--compare --source 0 --fg 1`, `--window "Forza" --source 0 --fg 1 --transfer-height 720 --quality 0 --base-fps 30`. Use real indices. `--transfer-height -1` enables adaptive mode. `--overlay` is experimental same-window presentation; `--hud` enables performance counters; `--vsync` forces blocking VSync.
 
-## Engine
-
-Dedicated source capture thread, three-slot source readback staging ring with nonblocking Map polling, two-packet newest-wins CPU handoff, and independent FG/presentation thread. Upload and Present may still block the FG worker but do not block the capture worker; cross-vendor transport is CPU staging, not peer-to-peer. Three real motion-search presets (native output resolution, 2× fixed, reduced 32px motion map on Performance and adaptive 16/32px Balanced). Sparse duplicate and scene-cut heuristics; capture resolution recovery; separate preview swap chain, VSync and smoothed source-cadence pacing. Captures are source-driven up to the configured sampling cap. No accurate game-native FPS, display scanout rate or input-latency claims.
-
-METRIC reports unique captured frames/s, interpolation Present calls/s, total Present calls/s, skips, probable duplicates, probable cuts, capture-to-upload CPU wall ms, pair wall ms, captured frame payload MB/s, and asynchronous FG GPU timestamp ms, optional source/FG driver utilization and temperatures, and local process video memory budget utilization (negative values unavailable). BENCH reports CPU transfer wall time and synchronized interpolation plus readback, not pure GPU time or negotiated PCIe bandwidth. WARP tests check all three motion presets, asynchronous staging round-trip and benchmark execution, not physical GPU performance.
-
-Known limits: experimental old-driver WGC support; blocking upload/presentation; coarse interpolation, missed duplicates/cuts, UI artifacts; no supported same-monitor fullscreen gameplay/input routing, HDR or exclusive fullscreen; DXGI budget preflight and sustained over-budget stop where supported, not a full VRAM manager; adaptive motion-map resolution, not full image downscaling. Actual device/driver compatibility and smooth gameplay on RX 5700 XT + GTX 570 must be tested. See docs/v0.2.md.
+## Validation limits
+CI verifies WARP motion, transfer, downsample color/order, benchmark, JavaScript bridge contract and Windows publication. It does not prove physical performance, scanout FPS, game compatibility, input passthrough or WebView2 rendering on the target PC. No claim of 40–48 FPS until measured. See docs/v0.3.md.

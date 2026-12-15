@@ -21,6 +21,8 @@ jobs:
         run: cmake --build build --config Release
       - name: Synthetic motion and transfer tests (WARP only)
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Validate Studio UI and message bridge contract
+        run: node studio/test-ui.cjs
       - name: Publish Studio
         run: dotnet publish studio/SplitFrameStudio.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o out
       - name: Package

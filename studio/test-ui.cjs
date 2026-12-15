@@ -1,0 +1,20 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const html=fs.readFileSync(__dirname+'/Studio.html','utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1];
+const elements=new Map(),sent=[];
+function el(id){if(!elements.has(id))elements.set(id,{innerHTML:'',textContent:'',value:'',selectedIndex:0,classList:{remove(){},add(){}},showModal(){},close(){},matches(){return false}});return elements.get(id)}
+let listener;
+const sandbox={document:{getElementById:el},window:{chrome:{webview:{postMessage:m=>sent.push(m),addEventListener:(_,fn)=>listener=fn}}},setTimeout(){},clearTimeout(){},confirm:()=>true};
+vm.createContext(sandbox);vm.runInContext(script,sandbox);
+assert.strictEqual(sent[0].action,'ready');
+const state={games:[{name:'Azimuth <test>',exe:'C:\\Games\\Azimuth.exe',quality:0,transferHeight:720}],selected:0,
+adapters:[{index:0,label:'Radeon',identity:'AMD',outputs:[]},{index:1,label:'GeForce',identity:'NV',outputs:['DISPLAY1']}],windows:[{title:'FH2',exe:'C:\\Games\\Azimuth.exe',handle:42}],
+metric:[24,24,48,0,0,0,12,20,80,5,40,50,30,36,5,6,6,1,1,0.5,2,0,1280,720],captureHistory:[20,24],presentHistory:[40,48],hardware:'actual GPU',log:'test',running:true,diagnostic:false,sourceIndex:0,fgIndex:1};
+listener({data:{type:'state',force:true,state}});
+assert(el('content').innerHTML.includes('48.0'));assert(el('content').innerHTML.includes('Azimuth &lt;test&gt;'));
+for(const p of ['Games','Frame Generation','Hardware','Settings','Dashboard']){
+  vm.runInContext('go('+JSON.stringify(p)+')',sandbox);assert(el('content').innerHTML.includes(p));
+}
+vm.runInContext("change('transferHeight','540');send('start')",sandbox);assert.strictEqual(sent.at(-2).value,'540');assert.strictEqual(sent.at(-1).action,'start');
+listener({data:{type:'state',force:true,state:{...state,running:false,metric:[],captureHistory:[],presentHistory:[]}}});assert(!el('content').innerHTML.includes('48.0'));
+console.log('Studio HTML: five pages, bridge actions, escaped data, and stopped telemetry passed.');
