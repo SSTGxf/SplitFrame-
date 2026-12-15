@@ -1,19 +1,22 @@
 name: Catalyst Mirage regression evidence
 on:
-  push:
+  pull_request:
     branches: [main]
-    paths:
-      - src/**
-      - CMakeLists.txt
-      - .catalyst/warp-verification.json
-      - .github/workflows/catalyst-verification.yml
+  merge_group:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: catalyst-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   compare:
+    name: Catalyst frame delivery
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || 'origin/main' }}
+      CANDIDATE_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,13 +32,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Compare v0.4.6 versus current revision (WARP only)
+      - name: Test frame delivery and compare WARP against the merge base
         shell: pwsh
         run: |
-          python catalyst/catalyst.py --repo splitframe --baseline 479d4137f3dae1b31c1eaae28efe1a1fd84b6036 --candidate "${{ github.sha }}" --config splitframe/.catalyst/warp-verification.json --report regression.json --text
+          $base = git -C splitframe rev-parse --verify "$env:BASE_SHA^{commit}"
+          if ($LASTEXITCODE) { throw 'Missing baseline' }
+          python catalyst/catalyst.py --repo splitframe --baseline $base --candidate $env:CANDIDATE_SHA --config splitframe/.catalyst/warp-verification.json --report regression.json --text
+          if ($LASTEXITCODE) { throw 'Catalyst build, test or benchmark failed' }
+          python splitframe/.catalyst/gate.py regression.json
+          if ($LASTEXITCODE) { throw 'Catalyst timing regression or missing evidence' }
+      - name: Require native delivery replay and retain its trace
+        shell: pwsh
+        run: |
+          cmake -S splitframe -B replay -A x64
+          if ($LASTEXITCODE) { throw 'Configure failed' }
+          cmake --build replay --config Release --target Mirage
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          ctest --test-dir replay -C Release -R '^mirage_delivery_replay$' --no-tests=error -V --output-log delivery.log
+          if ($LASTEXITCODE) { throw 'Native delivery replay failed' }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: catalyst-mirage-regression
-          path: regression.json
+          path: |
+            regression.json
+            delivery.log
           if-no-files-found: warn
