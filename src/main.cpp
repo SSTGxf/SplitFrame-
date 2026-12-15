@@ -74,11 +74,11 @@ static std::vector<DXGI_OUTPUT_DESC> outputs(Adapter const& a) {
 }
 // Read PCI bus properties only if the display device uniquely matches the DXGI PCI IDs.
 // Device properties are snapshots, not a throughput benchmark.
-static void pci_link(DXGI_ADAPTER_DESC1 const& d) {
+static std::wstring pci_link(DXGI_ADAPTER_DESC1 const& d,bool print=true) {
     constexpr GUID display{0x4d36e968,0xe325,0x11ce,{0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18}};
     constexpr GUID pci{0x3ab22e31,0x8264,0x4b4e,{0x9a,0xf5,0xa8,0xd2,0xd8,0xe3,0x3e,0x62}};
     HDEVINFO set=SetupDiGetClassDevsW(&display,nullptr,nullptr,DIGCF_PRESENT);
-    if(set==INVALID_HANDLE_VALUE)return;
+    if(set==INVALID_HANDLE_VALUE)return L"PCIe unavailable";
     struct Guard { HDEVINFO h; ~Guard(){SetupDiDestroyDeviceInfoList(h);} } guard{set};
     wchar_t key[64]{};swprintf_s(key,L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X",d.VendorId,d.DeviceId,d.SubSysId);
     SP_DEVINFO_DATA chosen{};unsigned matches=0;
@@ -88,16 +88,15 @@ static void pci_link(DXGI_ADAPTER_DESC1 const& d) {
         wchar_t id[1024]{};
         if(SetupDiGetDeviceInstanceIdW(set,&item,id,1024,nullptr)&&lower(id).starts_with(lower(key))){chosen=item;++matches;}
     }
-    if(matches!=1){std::wcout<<L"    PCIe snapshot unavailable (no unique PnP match)\n";return;}
+    if(matches!=1){if(print)std::wcout<<L"    PCIe snapshot unavailable (no unique PnP match)\n";return L"PCIe unavailable";}
     auto prop=[&](DWORD index){
         DEVPROPKEY k{pci,index};DEVPROPTYPE type=0;DWORD value=0;
         return SetupDiGetDevicePropertyW(set,&chosen,&k,&type,reinterpret_cast<PBYTE>(&value),sizeof(value),nullptr,0)
             &&type==DEVPROP_TYPE_UINT32?value:0u;
     };
     DWORD speed=prop(9),width=prop(10),maxSpeed=prop(11),maxWidth=prop(12);
-    if(speed&&width)std::wcout<<L"    PCIe current generation code="<<speed<<L" x"<<width<<L" (PnP snapshot; may idle down)\n";
-    else std::wcout<<L"    PCIe current link unavailable\n";
-    if(maxSpeed&&maxWidth)std::wcout<<L"    PCIe maximum device link code="<<maxSpeed<<L" x"<<maxWidth<<L"\n";
+    if(print){if(speed&&width)std::wcout<<L"    PCIe current generation code="<<speed<<L" x"<<width<<L" (PnP snapshot; may idle down)\n";else std::wcout<<L"    PCIe current link unavailable\n";if(maxSpeed&&maxWidth)std::wcout<<L"    PCIe maximum device link code="<<maxSpeed<<L" x"<<maxWidth<<L"\n";}
+    return speed&&width?L"PCIe G"+std::to_wstring(speed)+L" ×"+std::to_wstring(width)+L" snapshot":L"PCIe unavailable";
 }
 static void list(std::vector<Adapter> const& all) {
     for(size_t i=0;i<all.size();++i) {
@@ -412,6 +411,7 @@ struct Options {
     bool list=false,test=false,warp=false,automatic=false,fullscreen=false,sameMonitor=false;
     int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720;
     bool overlay=false,vsync=false,hud=false,legacyPresent=false;
+    int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent;
 };
@@ -429,6 +429,9 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--transfer-height")o.transferHeight=integer();
         else if(a==L"--overlay")o.overlay=true;
         else if(a==L"--hud")o.hud=true;
+        else if(a==L"--hud-scale")o.hudScale=integer();
+        else if(a==L"--hud-opacity")o.hudOpacity=integer();
+        else if(a==L"--hud-corner")o.hudCorner=integer();
         else if(a==L"--vsync")o.vsync=true;
         else if(a==L"--legacy-present")o.legacyPresent=true;
         else if(a==L"--output")o.output=value();
@@ -443,6 +446,7 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--base-fps")o.base=integer(); else if(a==L"--duration")o.duration=integer();
         else throw std::runtime_error("Unknown argument. Use --list, --self-test, --window or --auto.");
     }
+    require(o.hudScale>=50&&o.hudScale<=150&&o.hudOpacity>=35&&o.hudOpacity<=100&&o.hudCorner>=0&&o.hudCorner<=3,"Invalid HUD configuration.");
     require(o.base>=10&&o.base<=60&&o.duration>=0&&o.source>=-1&&o.fg>=-1,"Invalid option range.");
     require(o.quality>=0&&o.quality<=2&&o.benchWidth>=64&&o.benchWidth<=4096&&o.benchHeight>=64&&o.benchHeight<=4096,"Invalid quality or benchmark dimensions.");
     require(o.transferHeight==-1||o.transferHeight==0||o.transferHeight==540||o.transferHeight==720||o.transferHeight==1080,"Invalid transfer height.");
@@ -604,41 +608,7 @@ public:
     unsigned get_ready(){return uniqueReady.exchange(0);}
     bool done()const{return finished.load();}
 };
-static LRESULT CALLBACK hud_proc(HWND w,UINT m,WPARAM a,LPARAM b){
-    if(m==WM_NCHITTEST)return HTTRANSPARENT;
-    if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
-    if(m==WM_PAINT){
-        PAINTSTRUCT ps{};HDC dc=BeginPaint(w,&ps);RECT r{};GetClientRect(w,&r);
-        HBRUSH brush=CreateSolidBrush(RGB(17,18,24));FillRect(dc,&r,brush);DeleteObject(brush);
-        wchar_t text[512]{};GetWindowTextW(w,text,512);
-        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(205,191,255));
-        auto old=SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));r.left+=10;
-        DrawTextW(dc,text,-1,&r,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);SelectObject(dc,old);
-        EndPaint(w,&ps);return 0;
-    }
-    return DefWindowProcW(w,m,a,b);
-}
-struct Hud{
-    HWND w=nullptr;
-    Clock::time_point lastMove=Clock::now()-1s;
-    explicit Hud(bool enable){
-        if(!enable)return;
-        WNDCLASSW c{};c.lpfnWndProc=hud_proc;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=L"SplitFrameHud";
-        if(!RegisterClassW(&c))return;
-        w=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST,
-          c.lpszClassName,L"Mirage starting",WS_POPUP,0,0,460,32,nullptr,nullptr,c.hInstance,nullptr);
-        if(w){SetLayeredWindowAttributes(w,0,225,LWA_ALPHA);SetWindowDisplayAffinity(w,0x11);}
-    }
-    ~Hud(){if(w)DestroyWindow(w);}
-    void hide(){if(w)ShowWindow(w,SW_HIDE);}
-    void move(HWND dest){
-        if(!w||!IsWindowVisible(dest)||IsIconic(dest)){hide();return;}
-        auto now=Clock::now();if(now-lastMove<150ms&&IsWindowVisible(w))return;lastMove=now;
-        RECT r{};GetWindowRect(dest,&r);
-        SetWindowPos(w,HWND_TOPMOST,r.left+14,r.top+38,460,32,SWP_NOACTIVATE|SWP_SHOWWINDOW);
-    }
-    void update(std::wstring const& text){if(w){SetWindowTextW(w,text.c_str());InvalidateRect(w,nullptr,FALSE);}}
-};
+#include "hud.h"
 struct TimerPeriod{
     bool active=timeBeginPeriod(1)==TIMERR_NOERROR;
     ~TimerPeriod(){if(active)timeEndPeriod(1);}
@@ -665,7 +635,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     auto p=std::make_unique<Pipeline>(source,fg,w,h,false);
     p->quality=static_cast<UINT>(opt.quality);p->block=opt.quality==0?32u:16u;
     HWND dest=preview(opt,a,src,UINT(size.Width),UINT(size.Height));
-    Hud hud(opt.hud);
+    Hud hud(opt.hud,opt.hudScale,opt.hudOpacity,opt.hudCorner,srcAdapter.desc.Description,a.desc.Description,pci_link(srcAdapter.desc,false),pci_link(a.desc,false));
     auto dxgi=fg.dev.as<IDXGIDevice>();com_ptr<IDXGIAdapter> adapter;
     check_hresult(dxgi->GetAdapter(adapter.put()));com_ptr<IDXGIFactory> fact;
     check_hresult(adapter->GetParent(__uuidof(IDXGIFactory),fact.put_void()));
@@ -691,7 +661,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     unsigned captured=0,presents=0,dropped=0,generated=0,duplicates=0,cuts=0,gpuCount=0,overBudget=0;
     double transfer=0,pair=0,bytes=0,gpuMs=0,cadence=ms(interval),readbackMs=0,copyMs=0,uploadMs=0,presentMs=0,queueMs=0;
     unsigned presentDrops=0,attempts=0,poor=0,good=0,blackSamples=0;
-    bool paused=false,keyWasDown=false;
+    bool paused=false,keyWasDown=false,hudKeyWasDown=false;
     RECT lastOverlay{};auto trackAt=Clock::now()-1s;
     GpuTimer gpuTimer(fg);std::vector<uint8_t> prior;
     auto present=[&](){
@@ -711,6 +681,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         bool key=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F10)&0x8000);
         if(key&&!keyWasDown){paused=!paused;std::cout<<(paused?"FG paused; real frames only":"FG resumed")<<std::endl;}
         keyWasDown=key;
+        bool hudKey=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F11)&0x8000);
+        if(hudKey&&!hudKeyWasDown)hud.toggle();hudKeyWasDown=hudKey;
         if(opt.overlay){
             if(GetForegroundWindow()!=src||IsIconic(src)){ShowWindow(dest,SW_HIDE);hud.hide();std::this_thread::sleep_for(15ms);lastReal=now;continue;}
             if(now-trackAt>=100ms||!IsWindowVisible(dest)){
@@ -769,7 +741,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 else if(good>=8)nextHeight=chosenHeight<720?720:1080;
                 if(nextHeight!=chosenHeight){chosenHeight=nextHeight;producer.set_height(chosenHeight);poor=good=0;std::cout<<"Adaptive transfer height "<<chosenHeight<<std::endl;}
             }
-            wchar_t line[256]{};swprintf_s(line,L"Mirage %s  |  Capture %.1f  FG %.1f  Present %.1f  |  %ux%u",paused?L"PAUSED":L"2x",captured/seconds,generated/seconds,presents/seconds,w,h);hud.update(line);
+            HudSample hudData;hudData.capture=captured/seconds;hudData.generated=generated/seconds;hudData.present=presents/seconds;hudData.sourceUtil=ss.util;hudData.sourceTemp=ss.temp;hudData.fgUtil=fs.util;hudData.fgTemp=fs.temp;hudData.sourceBudget=sb>=0?sb*100:-1;hudData.fgBudget=fb>=0?fb*100:-1;hudData.transfer=bytes/seconds/1000000.0;hudData.gpu=gpuCount?gpuMs/gpuCount:-1;hudData.pair=captured?pair/captured:-1;hudData.width=w;hudData.height=h;hudData.quality=opt.quality;hudData.paused=paused;hud.update(hudData);
             if(opt.quality==1&&gpuCount){double ratio=(gpuMs/gpuCount)/cadence;if(ratio>0.40)p->block=32;else if(ratio<0.18)p->block=16;}
             if(sb>1.0||fb>1.0){if(++overBudget>=3)throw std::runtime_error("Local VRAM budget exceeded for three consecutive samples; capture stopped.");}else overBudget=0;
             std::cout<<std::fixed<<std::setprecision(2)<<"METRIC "<<captured/seconds<<","<<generated/seconds<<","<<presents/seconds
