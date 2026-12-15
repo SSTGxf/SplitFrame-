@@ -4,6 +4,7 @@ cbuffer Config : register(b0) { uint width; uint height; uint mode; uint quality
 Texture2D<float4> prevImage : register(t0);
 Texture2D<float4> nextImage : register(t1);
 Texture2D<float4> motionIn : register(t2);
+Texture2D<float4> historyImage : register(t5);
 RWTexture2D<float4> motionOut : register(u0);
 RWTexture2D<float4> imageOut : register(u1);
 
@@ -49,6 +50,17 @@ void Estimate(uint3 id : SV_DispatchThreadID) {
         float s = r + 0.0002 * float(abs(dx)+abs(dy));
         if (s < score) { score=s; residual=r; best=d; }
     }
+    if((padding.y&2u)!=0 && residual>=0.001){
+        int2 center=best;
+        [loop] for(int dy=-2;dy<=2;dy+=2)
+        [loop] for(int dx=-2;dx<=2;dx+=2){
+            int2 d=center+int2(dx,dy);
+            if(any(abs(d)>radius))continue;
+            float r=cost(origin,d,int(blockSize)/4);
+            float s=r+0.0002*float(abs(d.x)+abs(d.y));
+            if(s<score){score=s;residual=r;best=d;}
+        }
+    }
     motionOut[id.xy] = float4(float2(best),residual,1.0);
 }
 // Fixed 32-pixel performance blocks, 32 threads/group (one NVIDIA warp).
@@ -90,11 +102,20 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
             }
             float4 a=prevImage.Load(int3(bounded(p-da),0));
             float4 b=nextImage.Load(int3(bounded(p+db),0));
+            // Optional conservative occlusion heuristic, not an optical-flow visibility proof.
+            if((padding.y&4u)!=0){
+                float disagreement=abs(luminance(a.rgb)-luminance(b.rgb));
+                if((padding.y&8u)!=0){
+                    float3 older=historyImage.Load(int3(bounded(p-da-2*d),0)).rgb;
+                    disagreement=max(disagreement,0.5*abs(luminance(older)-luminance(a.rgb)));
+                }
+                if(disagreement>0.22){imageOut[id.xy]=tagged((t<0.5?a:b).rgb,p);return;}
+            }
             imageOut[id.xy]=tagged(lerp(a,b,t).rgb,p);
             return;
         }
         // Optional temporal fallback. This is blending, not motion reconstruction.
-        if(padding.y!=0){
+        if((padding.y&1u)!=0){
             float3 a=prevImage.Load(int3(p,0)).rgb;
             float3 b=nextImage.Load(int3(p,0)).rgb;
             float t=padding.z==1?1.0/3.0:padding.z==2?2.0/3.0:0.5;
@@ -122,5 +143,32 @@ void Downsample(uint3 id:SV_DispatchThreadID){
     float4 d=scaleInput.Load(int3(clamp(q+int2(1,1),int2(0,0),hi),0));
     float4 v=lerp(lerp(a,b,t.x),lerp(c,d,t.x),t.y);
     scaleOutput[id.xy]=float4(v.bgr,1);
+}
+
+// FG adapter post-processing. No source adapter transfers at the expanded resolution.
+Texture2D<float4> postInput : register(t4);
+RWTexture2D<float4> postOutput : register(u3);
+float3 postSample(float2 p,int2 hi){
+    int2 q=int2(floor(p));float2 t=frac(p);
+    float3 a=postInput.Load(int3(clamp(q,int2(0,0),hi),0)).rgb;
+    float3 b=postInput.Load(int3(clamp(q+int2(1,0),int2(0,0),hi),0)).rgb;
+    float3 c=postInput.Load(int3(clamp(q+int2(0,1),int2(0,0),hi),0)).rgb;
+    float3 d=postInput.Load(int3(clamp(q+int2(1,1),int2(0,0),hi),0)).rgb;
+    return lerp(lerp(a,b,t.x),lerp(c,d,t.x),t.y);
+}
+[numthreads(16,8,1)]
+void PostProcess(uint3 id:SV_DispatchThreadID){
+    if(id.x>=width||id.y>=height)return;
+    uint iw,ih;postInput.GetDimensions(iw,ih);
+    int2 hi=int2(iw,ih)-1;
+    float2 p=(float2(id.xy)+0.5)*float2(iw,ih)/float2(width,height)-0.5;
+    float3 c=postSample(p,hi);
+    if(mode!=0){
+        float3 a=postSample(p+float2(-1,0),hi),b=postSample(p+float2(1,0),hi);
+        float3 u=postSample(p+float2(0,-1),hi),v=postSample(p+float2(0,1),hi);
+        float3 lo=min(c,min(min(a,b),min(u,v))),high=max(c,max(max(a,b),max(u,v)));
+        c=clamp(c+0.20*(c-(a+b+u+v)*0.25),lo,high);
+    }
+    postOutput[id.xy]=float4(saturate(c),1);
 }
 )HLSL";

@@ -97,3 +97,23 @@ static_assert(midpoint_retry_budget(50000)==6000);
 static_assert(delivery_hold_us(30000,16667,true)==20000);
 static_assert(delivery_hold_us(12000,16667,true)==12000);
 static_assert(delivery_hold_us(30000,16667,false)==30000);
+
+constexpr int64_t frame_step_us(int64_t cadence,unsigned count,int64_t refresh,bool sync){
+    auto step=cadence/static_cast<int64_t>(count?count:1);
+    if(step<1000)step=1000;
+    return sync&&step<refresh?refresh:step;
+}
+constexpr bool triple_fits(double sourceFps,unsigned hz){return sourceFps>0&&sourceFps*3.0<=double(hz)*1.02;}
+struct AdaptiveWork{
+    unsigned multiplier=2,good=0,bad=0;bool enhanced=false;
+    constexpr void update(bool pressure,bool headroom,bool fits){
+        if(pressure||!fits){++bad;good=0;if(bad>=2){multiplier=2;enhanced=false;}}
+        else if(headroom){bad=0;if(++good>=4){multiplier=3;enhanced=true;good=4;}}
+        else{good=bad=0;}
+    }
+};
+static_assert(frame_step_us(50000,3,16667,true)==16667);
+static_assert(frame_step_us(50000,2,16667,true)==25000);
+static_assert(triple_fits(20,60)&&!triple_fits(30,60));
+constexpr bool adaptive_work_test(){AdaptiveWork a;for(int i=0;i<4;++i)a.update(false,true,true);if(a.multiplier!=3||!a.enhanced)return false;for(int i=0;i<2;++i)a.update(true,false,true);return a.multiplier==2&&!a.enhanced;}
+static_assert(adaptive_work_test());
