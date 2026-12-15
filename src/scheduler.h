@@ -1,19 +1,57 @@
 #pragma once
 #include <cstdint>
+// Previous Present acceptance is deliberately NOT an eligibility input.
+constexpr bool midpoint_eligible(bool first,bool paused,bool cut,bool repeat){
+    return !first&&!paused&&!cut&&!repeat;
+}
+static_assert(midpoint_eligible(false,false,false,false));
+static_assert(!midpoint_eligible(true,false,false,false)&&!midpoint_eligible(false,true,false,false)&&!midpoint_eligible(false,false,true,false)&&!midpoint_eligible(false,false,false,true));
 // Single-owner bounded scheduler. Time is monotonic microseconds.
 struct FrameSchedule {
     bool pending=false;
     int64_t readyAt=0,expireAt=0;
-    constexpr void arm(int64_t now,int64_t delay,int64_t ttl){pending=true;readyAt=now+delay;expireAt=now+ttl;}
+    unsigned attempts=0;
+    constexpr void arm(int64_t now,int64_t delay,int64_t ttl){pending=true;readyAt=now+delay;expireAt=now+ttl;attempts=0;}
     constexpr bool due(int64_t now)const{return pending&&now>=readyAt&&now<expireAt;}
     constexpr bool expired(int64_t now)const{return pending&&now>=expireAt;}
+    constexpr void retry(int64_t now){++attempts;readyAt=now+2000;}
     constexpr void clear(){pending=false;}
+};
+// High readback age alone must not shrink a ring that is already dropping admissions.
+// After a full ring, restore depth 3 and wait 60 completed copies before reconsidering.
+struct CapturePressure {
+    unsigned limit=3,cooldown=0,high=0,low=0;
+    double age=0;
+    constexpr void full(){limit=3;cooldown=60;high=low=0;}
+    constexpr void completed(double ms,double interval){
+        age=age==0?ms:0.8*age+0.2*ms;
+        if(cooldown){--cooldown;return;}
+        high=age>2*interval?high+1:0;
+        low=age<0.75*interval?low+1:0;
+        if(high>=8){limit=2;high=0;}
+        if(low>=20){limit=3;low=0;}
+    }
 };
 constexpr bool frame_schedule_test(){
     FrameSchedule s;
     if(s.due(0)||s.expired(0))return false;
-    s.arm(100,10,30);
-    if(s.due(109)||!s.due(110)||s.expired(129)||!s.expired(130)||s.due(130))return false;
-    s.clear();return !s.due(140)&&!s.expired(140);
+    s.arm(100,10,4000);
+    if(s.due(109)||!s.due(110))return false;
+    s.retry(110);
+    if(s.attempts!=1||s.due(2109)||!s.due(2110)||s.expired(4099)||!s.expired(4100)||s.due(4100))return false;
+    s.clear();return !s.due(4200)&&!s.expired(4200);
+}
+constexpr bool pressure_test(){
+    CapturePressure p;
+    for(int i=0;i<8;++i)p.completed(100,16);
+    if(p.limit!=2)return false;
+    p.full();if(p.limit!=3)return false;
+    for(int i=0;i<60;++i)p.completed(100,16);
+    if(p.limit!=3)return false;
+    for(int i=0;i<8;++i)p.completed(100,16);
+    if(p.limit!=2)return false;
+    for(int i=0;i<80;++i)p.completed(1,16);
+    return p.limit==3;
 }
 static_assert(frame_schedule_test());
+static_assert(pressure_test());

@@ -1,4 +1,4 @@
-# SplitFrame Studio / Mirage v0.4.5 (experimental)
+# SplitFrame Studio / Mirage v0.4.5.1 (experimental)
 
 External dual-GPU frame interpolation without game modifications or injection. v0.2 was tested on RX 5700 XT + GTX 570 with 5 unique captures/s and 10 Present calls/s; the observed 262.6 ms capture-to-upload CPU wall time and 181.6 ms pair time motivated this update. These are not actual scanout FPS or input latency.
 
@@ -69,3 +69,6 @@ Studio packages checksum-pinned PresentMon 2.6.1. Start Mirage and use Dashboard
 
 ### Controlled source and content evidence
 Run `MirageTestSource.exe --fps 20 --seconds 120` (or 30 FPS) and add its window in Studio. Ctrl+F9 enables visible markers and bounded nonblocking GPU readback sampling; the native trace companion `.content.csv` records per-present RGB differences from both endpoints excluding the marker. The verification summary joins sampled midpoint content to uniquely matched ETW displayed events, if available. This diagnostic copies extra data and can affect performance; use unmarked runs for timing. See docs/v0.4.5-validation.md for the full physical matrix and proposed release gates. Catalyst regression CI is WARP-only.
+
+## v0.4.5.1 — Gameplay scheduler recovery
+The physical log showed 44 captures, 19 accepted real frames, 25 abandoned real frames and zero midpoint attempts across four reporting intervals. Remove the previous-real acceptance gate entirely. Legacy blocking VSync restores the immediate midpoint/real pair path. Other modes retain one pending real frame, cache its rendered pixels across retries, retry at >=2 ms intervals, and make a final nonblocking real attempt at a cadence-dependent deadline before counting an abandonment. PRESENT STATUS now separates byte-identical repeat skips, unavailable presentation capacity, real rejections, retries and deadline attempts. Capture pressure restores depth three after a full ring and inhibits contraction for 60 completed readbacks. Compile-time scheduler and pressure regressions cover eligibility, retry timing and pressure recovery. Trace-open failure is nonfatal; same-window focus is explicitly logged. PresentMon, marker/content verification and existing UI/CSV contract are retained. Physical recovery remains unverified; accepted presents are not displayed FPS.
