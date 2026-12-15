@@ -1,0 +1,43 @@
+name: Catalyst Mirage software baseline
+on:
+  push:
+    branches: ['catalyst/mirage-baseline']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  catalyst:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: splitframe
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SSTGxf/Catalyst
+          ref: 0a1fbf85f37271aadd403dea89e6c30fb8875507
+          path: catalyst
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run Catalyst discovery on pinned Mirage revision
+        shell: pwsh
+        run: |
+          python catalyst/catalyst.py --repo splitframe --baseline 26eba44a85103c93b5f25e8c6895733e9735adaa --discover --config splitframe/.catalyst/warp-baseline.json --plan-dir discovery
+      - name: Run Catalyst WARP baseline (software only)
+        shell: pwsh
+        run: |
+          python catalyst/catalyst.py --repo splitframe --baseline 26eba44a85103c93b5f25e8c6895733e9735adaa --config splitframe/.catalyst/warp-baseline.json --report baseline.json --text
+      - name: Upload evidence even if experiment fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalyst-mirage-warp-evidence
+          path: |
+            discovery/
+            baseline.json
+          if-no-files-found: warn

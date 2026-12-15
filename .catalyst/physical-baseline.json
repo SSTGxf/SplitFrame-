@@ -1,0 +1,49 @@
+{
+  "build": [
+    [
+      "cmake",
+      "-S",
+      ".",
+      "-B",
+      "build",
+      "-A",
+      "x64"
+    ],
+    [
+      "cmake",
+      "--build",
+      "build",
+      "--config",
+      "Release"
+    ]
+  ],
+  "test": [
+    [
+      "ctest",
+      "--test-dir",
+      "build",
+      "-C",
+      "Release",
+      "--output-on-failure",
+      "--no-tests=error"
+    ]
+  ],
+  "benchmark": [
+    "build/Release/Mirage.exe",
+    "--benchmark",
+    "--source",
+    "0",
+    "--fg",
+    "1",
+    "--width",
+    "960",
+    "--height",
+    "540",
+    "--quality",
+    "0"
+  ],
+  "warmups": 2,
+  "samples": 9,
+  "timeout_seconds": 300,
+  "min_improvement_percent": 5
+}
