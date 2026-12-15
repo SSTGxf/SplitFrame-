@@ -2,7 +2,7 @@
 
 ## v0.5.4 — Synchronized native delivery
 
-Native interpolation requests synchronized presentation unless explicitly using fast legacy mode. Separate production and retirement events allow ordered same-context copies without a CPU production-fence wait. A drained queue rebases its schedule after stalls. The dashboard distinguishes accepted submissions from a completed 20-second ETW measurement; numeric ETW correlation is included in opted-in telemetry. Automatic display checks default on for new preferences; existing settings are retained. WARP tests are not physical display proof. Validate displayed midpoint counts, pacing, and distinct content on real hardware before calling the release stable.
+Native interpolation requests synchronized presentation unless explicitly using fast legacy mode. Separate production and retirement events allow ordered same-context copies without a CPU production-fence wait. A drained queue rebases its schedule after stalls. The dashboard distinguishes accepted submissions from a completed 20-second ETW measurement; numeric ETW correlation is included in opted-in telemetry. Automatic display checks default on for new preferences; existing settings are retained. If an existing profile has automatic display verification disabled, enable it in Settings or use Verify displayed FPS while the game is focused. Successful Present calls do not establish displayed FPS. WARP tests are not physical display proof. Validate displayed midpoint counts, pacing, and distinct content on real hardware before calling the release stable.
 
 ## v0.5.3 — Native output and synchronization candidate
 

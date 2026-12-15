@@ -107,12 +107,11 @@ class FrameDelivery {
     unsigned nativeCount()const{unsigned n=0;for(auto const& i:nativeImages)if(i.state)++n;return n;}
     Clock::time_point previousPoll{};
     Clock::time_point lastReturn{};
-    bool flushRetired=false;
     Clock::time_point lastFenceFlush{};
-    void flush_native(){fg.ctx->Flush();lastFenceFlush=Clock::now();flushRetired=false;}
+    void flush_native(){fg.ctx->Flush();lastFenceFlush=Clock::now();}
     void native_poll(){
-        // Batch events from skipped images. No pending image can be reused.
-        if(flushRetired)flush_native();
+        // No pending image can be reused. Successful Present submits its copy;
+        // publication and rejected copies already flush, with a bounded watchdog.
         auto tick=Clock::now();
         if(previousPoll!=Clock::time_point{})stats.maxPollGapMs=std::max(stats.maxPollGapMs,ms(tick-previousPoll));
         previousPoll=tick;
@@ -142,8 +141,7 @@ class FrameDelivery {
         // Skipped images have no additional reader; their production event is enough.
         // Accepted or rejected copies retain their independent retirement event.
         i.state=3;
-        if(i.buffer.pending||i.productionPending)flushRetired=true;
-        else i.state=0;
+        if(!i.buffer.pending&&!i.productionPending)i.state=0;
     }
     void native_clear(){
         for(auto& i:nativeImages)if(i.state==2){if(i.phase)++stats.stale;else ++stats.abandoned;native_retire(i);}
@@ -214,7 +212,7 @@ class FrameDelivery {
             lastReturn=returned;
             // Space accepted submissions even after a driver stall; the waitable chain
             // remains the final capacity gate.
-            nativeLastAccepted=returned;++stats.accepted;
+            nativeLastAccepted=sync&&nativeBlocking?before:returned;++stats.accepted;
             if(real){++stats.real;stats.realAge+=ms(returned-i.capture);}else{++stats.midpoints;if(i.phase==1)++stats.firstGenerated;else ++stats.secondGenerated;}
             // Keep the absolute deadlines assigned at publication. The spacing
             // guard above still prevents back-to-back presents after a stall.
@@ -519,7 +517,8 @@ public:
             // Fractional generation alternates one- and two-image packets.
             // A single image spends only one slot, never the whole source period.
             bool queued=false;for(auto const& image:nativeImages)if(image.state==2)queued=true;
-            auto anchor=Clock::time_point(std::chrono::duration_cast<Clock::duration>(us(native_anchor_us(std::chrono::duration_cast<us>(now.time_since_epoch()).count(),std::chrono::duration_cast<us>(nextSlot.time_since_epoch()).count(),queued))));
+            auto anchorUs=native_anchor_us(std::chrono::duration_cast<us>(now.time_since_epoch()).count(),std::chrono::duration_cast<us>(nextSlot.time_since_epoch()).count(),queued);
+            auto anchor=Clock::time_point(std::chrono::duration_cast<Clock::duration>(us(anchorUs)));
             auto tail=anchor+us(step*(count-1));
             nextSlot=tail+us(nativeRefreshUs);
             if(count==1&&(!opt.vsync||opt.fastLegacy)&&half*2<nativeRefreshUs)nextSlot=now;
@@ -566,6 +565,7 @@ public:
             for(unsigned phase:{1u,2u,0u}){
                 NativeImage* found=nullptr;for(auto& img:nativeImages)if(img.state==2&&img.phase==phase)found=&img;
                 require(found!=nullptr,"Native phase missing.");
+                require(found->productionPending&&!found->buffer.pending,"Production incorrectly blocks ordered backbuffer copy.");
                 fg.ctx->CopyResource(read.get(),found->buffer.image.get());
                 D3D11_MAPPED_SUBRESOURCE map{};check_hresult(fg.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&map));
                 bool match=true;auto expected=static_cast<uint8_t>(round*17+(phase?phase-1:2)*53);
