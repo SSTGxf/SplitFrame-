@@ -74,7 +74,7 @@ internal sealed class TelemetrySession
             }
             var ended=DateTimeOffset.UtcNow;
             File.WriteAllText(Path.Combine(tmp,"manifest.json"),JsonSerializer.Serialize(new{
-                schema=1,sessionId=id,version="0.4.6.2",startedUtc=started,endedUtc=ended,durationSeconds=(ended-started).TotalSeconds,
+                schema=1,sessionId=id,version="0.5.0",startedUtc=started,endedUtc=ended,durationSeconds=(ended-started).TotalSeconds,
                 exitCode,reason,settings,files
             },new JsonSerializerOptions{WriteIndented=true}));
             Directory.Move(tmp,final);return final;

@@ -2,6 +2,7 @@
 // Included after the D3D11, Options, Clock and window helpers in main.cpp.
 struct DeliveryStats {
     unsigned accepted=0,midpoints=0,real=0,rejected=0,attempts=0,abandoned=0,realRejected=0,retries=0,stale=0,pairs=0,gpuWaits=0,capacitySkips=0,midRetries=0,bufferStalls=0;
+    double maxPollGapMs=0,maxFenceAgeMs=0;unsigned shedPairs=0;
     double presentMs=0,copyMs=0,ageMs=0,gpuWaitMs=0,bufferStallMs=0;
     unsigned firstGenerated=0,secondGenerated=0,mutexMisses=0,producerMutexMisses=0;
     double mutexMs=0,producerMutexMs=0;
@@ -88,9 +89,13 @@ class FrameDelivery {
     int64_t nativeRefreshUs=16667;
     std::ofstream nativeTrace;
     unsigned nativeCount()const{unsigned n=0;for(auto const& i:nativeImages)if(i.state)++n;return n;}
+    Clock::time_point previousPoll{};
     void native_poll(){
+        auto tick=Clock::now();
+        if(previousPoll!=Clock::time_point{})stats.maxPollGapMs=std::max(stats.maxPollGapMs,ms(tick-previousPoll));
+        previousPoll=tick;
         for(auto& i:nativeImages)if(i.state==3&&i.buffer.poll(fg)){
-            stats.gpuWaitMs+=ms(Clock::now()-i.buffer.submitted);++stats.gpuWaits;i.state=0;
+            double age=ms(Clock::now()-i.buffer.submitted);stats.maxFenceAgeMs=std::max(stats.maxFenceAgeMs,age);stats.gpuWaitMs+=age;++stats.gpuWaits;i.state=0;
         }
     }
     void native_retire(NativeImage& i){
@@ -122,7 +127,7 @@ class FrameDelivery {
         bool sync=opt.vsync&&!opt.fastLegacy;
         auto spacing=std::chrono::microseconds(sync?nativeRefreshUs:1000);
         auto due=std::max(i.due,nativeLastAccepted+spacing);
-        if(!real&&newer&&now>i.deadline){++stats.stale;native_retire(i);return;}
+        if(!real&&(now>=i.deadline||phase_expired(std::chrono::duration_cast<std::chrono::microseconds>(now-i.due).count(),i.step,newer))){++stats.stale;native_retire(i);return;}
         if(now<due||!i.buffer.poll(fg))return;
         bool ready=!capacity||WaitForSingleObject(capacity,0)==WAIT_OBJECT_0;
         if(!ready&&now<i.deadline)return;
@@ -367,21 +372,33 @@ public:
             return;
         }
         done=false;worker=std::jthread([this](std::stop_token token){run(token);});}
-    int reserve(){
+    int reserve(unsigned wanted=3,bool automatic=false){
         if(native){
             native_poll();
             unsigned queuedReal=0,free=0;
             for(auto const& i:nativeImages){if(i.state==2&&i.phase==0)++queuedReal;if(!i.state)++free;}
-            if(queuedReal>=2||free<atlasPlanes){
+            wanted=std::min(wanted,atlasPlanes);
+            unsigned count=native_admit(wanted,free,automatic);
+            if(queuedReal>=2||!count){
                 if(nativeBlockedAt==Clock::time_point{})nativeBlockedAt=Clock::now();return -1;
             }
             if(nativeBlockedAt!=Clock::time_point{}){++stats.bufferStalls;stats.bufferStallMs+=ms(Clock::now()-nativeBlockedAt);nativeBlockedAt={};}
+            if(count<wanted)++stats.shedPairs;
             reservation.fill(-1);unsigned n=0;
-            for(int i=0;i<static_cast<int>(nativeImages.size())&&n<atlasPlanes;++i)if(!nativeImages[i].state){nativeImages[i].state=1;reservation[n++]=i;}
+            for(int i=0;i<static_cast<int>(nativeImages.size())&&n<count;++i)if(!nativeImages[i].state){
+                nativeImages[i].state=1;
+                reservation[n==count-1?atlasPlanes-1:n]=i;
+                ++n;
+            }
             return 0;
         }
         for(int i=0;i<static_cast<int>(slots.size());++i){int free=0;if(slots[i].state.compare_exchange_strong(free,1))return i;}
         return -1;
+    }
+    unsigned admitted(unsigned requested)const{
+        if(!native)return requested;
+        unsigned n=0;for(int index:reservation)if(index>=0)++n;
+        return n;
     }
     bool prepare(int i,UINT w,UINT h){
         if(native){
@@ -407,8 +424,10 @@ public:
             auto now=Clock::now();unsigned count=1+(midpoint?1:0)+(second?1:0);
             int64_t step=frame_step_us(half*2,count,nativeRefreshUs,opt.vsync&&!opt.fastLegacy);
             for(UINT plane=0;plane<atlasPlanes;++plane){
-                auto& img=nativeImages[reservation[plane]];bool real=plane==atlasPlanes-1;
+                bool real=plane==atlasPlanes-1;
                 uint64_t id=real?allocate_id():(plane==0?midpoint:second);
+                if(reservation[plane]<0){require(!id,"Missing reserved phase.");continue;}
+                auto& img=nativeImages[reservation[plane]];
                 if(!id){img.state=0;continue;}
                 img.phase=real?0:plane+1;img.source=source;img.id=id;img.epoch=epoch.load();img.repeat=repeat;img.marker=marker;img.retries=0;
                 img.capture=capture;img.published=now;img.step=step;
@@ -454,6 +473,19 @@ public:
             require(checked==3,"Native phase count mismatch.");
             auto deadline=Clock::now()+10s;while(nativeCount()&&Clock::now()<deadline){native_poll();std::this_thread::sleep_for(1ms);}
             require(nativeCount()==0,"Native texture fence retirement timed out.");
+        }
+        for(unsigned count:{1u,2u}){
+            int slot=reserve(count,true);
+            require(slot>=0&&admitted(3)==count&&reservation[2]>=0&&reservation[1]<0,"Sparse native reservation failed.");
+            require(prepare(slot,w,h),"Sparse prepare failed.");
+            if(count==2)copy_image(slot,input.get(),0);
+            copy_image(slot,input.get(),2);
+            publish(slot,8,count==2?allocate_id():0,0,false,false,25000,Clock::now());
+            require(nativeCount()==count,"Sparse publish failed.");
+            native_clear();
+            auto until=Clock::now()+10s;
+            while(nativeCount()&&Clock::now()<until){native_poll();std::this_thread::sleep_for(1ms);}
+            require(!nativeCount(),"Sparse pool failed to drain.");
         }
         // Two real frames maximum, even with spare physical buffers.
         for(unsigned i=0;i<2;++i){int slot=reserve();require(slot>=0&&prepare(slot,w,h),"Native queue reservation failed.");copy_image(slot,input.get(),2);publish(slot,10+i,0,0,false,false,25000,Clock::now());}

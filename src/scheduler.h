@@ -118,6 +118,18 @@ static_assert(triple_fits(20,60)&&!triple_fits(30,60));
 constexpr bool adaptive_work_test(){AdaptiveWork a;for(int i=0;i<4;++i)a.update(false,true,true);if(a.multiplier!=3||!a.enhanced)return false;for(int i=0;i<2;++i)a.update(true,false,true);return a.multiplier==2&&!a.enhanced;}
 static_assert(adaptive_work_test());
 
+// Auto may shed generated phases to admit a fresh real image.
+constexpr unsigned native_admit(unsigned wanted,unsigned freeSlots,bool automatic){
+    return freeSlots>=wanted?wanted:(automatic?freeSlots:0u);
+}
+static_assert(native_admit(3,2,true)==2 && native_admit(2,1,true)==1);
+static_assert(native_admit(3,2,false)==0 && native_admit(2,0,true)==0);
+constexpr bool phase_expired(int64_t lateUs,int64_t stepUs,bool newer){
+    return lateUs>=stepUs || (newer && lateUs>=stepUs/2);
+}
+static_assert(phase_expired(8000,16000,true)&&!phase_expired(8000,16000,false));
+static_assert(phase_expired(16000,16000,false)&&!phase_expired(-1,16000,true));
+
 // Generated phases precede their associated real image; chronological source IDs win.
 constexpr unsigned native_order(unsigned phase){return phase?phase:3;}
 static_assert(native_order(1)<native_order(2)&&native_order(2)<native_order(0));

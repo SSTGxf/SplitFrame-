@@ -1,4 +1,16 @@
-# SplitFrame Studio / Mirage v0.4.5.1 (experimental)
+# SplitFrame Studio / Mirage v0.5.0 (experimental)
+
+## v0.5.0 — Fermi Native delivery and diagnostics
+
+For the RX 5700 XT source and GTX 570 generation GPU, select Fermi Native and Auto multiplier. Existing profiles retain their saved choices. Native mode now reserves only the active phase count when a source packet is waiting. Auto can use 2× or real-only delivery immediately when the full packet will not fit. Explicit 2× and 3× keep their reservation sizes. Late intermediate frames expire after one phase interval, or half an interval with a newer packet waiting. A texture still needs a completed event before reuse.
+
+Auto promotion uses the faster of ready and consumed source rates to check refresh headroom. Sustained mailbox replacement or phase shedding suppresses promotion. The active multiplier is the controller target. Check first_generated, second_generated, real_accepted and native_shed_pairs for actual work. The two new maxima native_max_poll_gap_ms and native_max_fence_age_ms distinguish gaps in CPU polling from observed fence age. Neither measures isolated GPU execution or scanout.
+
+### Controlled comparison
+
+Run tools/Compare-SplitFrame.ps1 from the repository with -Bin pointing to the extracted Windows build and -GameProcess azimuth. Keep the scene and monitor routing consistent. The script runs a native game baseline, capture alone, dual-GPU real-only, dual Auto, dual fixed 3× and same-adapter Auto. The last diagnostic keeps the CPU transfer path and uses two devices on the source adapter. These runs are windowed. PresentMon evidence requires ETW access. Inspect raw dropped/display events and compare the game separately. Studio's Verify displayed FPS remains available for an individual live run. Keep raw traces local as they may contain process names. No physical FPS improvement is claimed by the software tests.
+
+For an isolated source test use Mirage.exe --source 0 --fg 1 --window Azimuth --capture-only --transfer-height 540 --base-fps 60 --duration 20. The test skips output creation and interpolation. The same-adapter diagnostic requires explicit --same-adapter-test and matching indices.
 
 External dual-GPU frame interpolation without game modifications or injection. v0.2 was tested on RX 5700 XT + GTX 570 with 5 unique captures/s and 10 Present calls/s; the observed 262.6 ms capture-to-upload CPU wall time and 181.6 ms pair time motivated this update. These are not actual scanout FPS or input latency.
 

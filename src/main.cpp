@@ -635,6 +635,7 @@ struct Options {
     bool list=false,test=false,warp=false,automatic=false,fullscreen=false,sameMonitor=false;
     int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720,multiplier=2,outputHeight=0,enhance=0;
     bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
+    bool captureOnly=false,sameAdapterTest=false;
     bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false;
     int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
@@ -666,6 +667,8 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--delivery-test")o.deliveryTest=true;
         else if(a==L"--output-buffer-test")o.outputBufferTest=true;
         else if(a==L"--post-test")o.postTest=true;
+        else if(a==L"--capture-only")o.captureOnly=true;
+        else if(a==L"--same-adapter-test")o.sameAdapterTest=true;
         else if(a==L"--fermi-native")o.fermiNative=true;
         else if(a==L"--fermi-cache")o.fermiCache=true;
         else if(a==L"--native-test")o.nativeTest=true;
@@ -978,6 +981,25 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
     int chosenHeight=opt.transferHeight<0?540:opt.transferHeight;
+    if(opt.captureOnly){
+        CaptureProducer capture(source,item,src,opt.base,chosenHeight,opt.dedupe);
+        auto begin=Clock::now(),last=begin;
+        unsigned consumed=0,total=0;
+        std::cout<<"elapsed_s,wgc_arrivals_fps,source_ready_fps,consumed_fps,source_cadence_ms\n";
+        while(pump()&&IsWindow(src)&&!stop.stopped()&&!capture.done()){
+            if(auto frame=capture.take()){capture.recycle(std::move(frame->pixels));++consumed;++total;}
+            else std::this_thread::sleep_for(1ms);
+            auto now=Clock::now();
+            if(now-last>=1s){
+                double seconds=ms(now-last)/1000.;
+                std::cout<<ms(now-begin)/1000.<<','<<capture.get_arrivals()/seconds<<','<<capture.get_ready()/seconds<<','<<consumed/seconds<<','<<capture.cadence_ms()<<std::endl;
+                last=now;consumed=0;
+            }
+            if(now-begin>=std::chrono::seconds(opt.duration?opt.duration:20)||(GetAsyncKeyState(VK_F12)&0x8000))break;
+        }
+        require(total>0,"Capture-only diagnostic received no frames.");
+        return 0;
+    }
     auto dimensions=transfer_size(UINT(size.Width),UINT(size.Height),chosenHeight);
     UINT w=dimensions.first,h=dimensions.second;
     UINT atlasPlanes=(opt.multiplier==0||opt.multiplier==3)?3u:2u;
@@ -1086,7 +1108,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     if(!opt.tracePath.empty()){
         auto path=std::filesystem::path(opt.tracePath);path+=L".metrics.csv";
         metricsFile.open(path,std::ios::out|std::ios::trunc);
-        if(metricsFile.is_open())metricsFile<<"elapsed_s,captured_fps,midpoint_present_fps,present_accepted_fps,skipped,probable_duplicates,cuts,capture_to_upload_ms,pair_wall_ms,payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_budget_pct,fg_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,width,height,wgc_arrivals_fps,source_ready_fps,source_submit_ms,backbuffer_copy_call_ms,midpoint_cpu_submit_ms,real_cpu_submit_ms,gpu_timer_samples,gpu_timer_missed,gpu_timer_failed,gpu_timer_disjoint,gpu_timer_pending,completion_pending,staging_full,staging_superseded,real_accepted,midpoint_accepted,real_abandoned,skip_capacity,skip_repeat,blocking_present,delivery_worker,delivery_queue_full,delivery_stale_midpoints,delivery_pair_age_ms,delivery_publish_ms,delivery_gpu_wait_ms,delivery_present_inflight_ms,delivery_slots_busy,delivery_output_pending,delivery_buffer_stalls,delivery_buffer_stall_ms,delivery_capacity_skips,delivery_mid_capacity_waits,accepted_multiplier,requested_multiplier,active_multiplier,output_width,output_height,enhancement_active,refresh_hz,fermi_native,source_timestamp_samples,source_cadence_ms,cpu_superseded,fg_local_mib,fg_nonlocal_mib,fg_local_budget_mib,fg_dedicated_capacity_mib,residency_full,residency_shared,residency_evicted,native_pool_mib,first_generated,second_generated,reader_mutex_misses,reader_mutex_call_ms,writer_mutex_misses,writer_mutex_call_ms\n";
+        if(metricsFile.is_open())metricsFile<<"elapsed_s,captured_fps,midpoint_present_fps,present_accepted_fps,skipped,probable_duplicates,cuts,capture_to_upload_ms,pair_wall_ms,payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_budget_pct,fg_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,width,height,wgc_arrivals_fps,source_ready_fps,source_submit_ms,backbuffer_copy_call_ms,midpoint_cpu_submit_ms,real_cpu_submit_ms,gpu_timer_samples,gpu_timer_missed,gpu_timer_failed,gpu_timer_disjoint,gpu_timer_pending,completion_pending,staging_full,staging_superseded,real_accepted,midpoint_accepted,real_abandoned,skip_capacity,skip_repeat,blocking_present,delivery_worker,delivery_queue_full,delivery_stale_midpoints,delivery_pair_age_ms,delivery_publish_ms,delivery_gpu_wait_ms,delivery_present_inflight_ms,delivery_slots_busy,delivery_output_pending,delivery_buffer_stalls,delivery_buffer_stall_ms,delivery_capacity_skips,delivery_mid_capacity_waits,accepted_multiplier,requested_multiplier,active_multiplier,output_width,output_height,enhancement_active,refresh_hz,fermi_native,source_timestamp_samples,source_cadence_ms,cpu_superseded,fg_local_mib,fg_nonlocal_mib,fg_local_budget_mib,fg_dedicated_capacity_mib,residency_full,residency_shared,residency_evicted,native_pool_mib,first_generated,second_generated,reader_mutex_misses,reader_mutex_call_ms,writer_mutex_misses,writer_mutex_call_ms,native_max_poll_gap_ms,native_max_fence_age_ms,native_shed_pairs\n";
         else std::cout<<"WARNING: persistent metrics unavailable."<<std::endl;
     }
     struct ContentProbe {
@@ -1211,21 +1233,22 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         }
         // Keep consuming fresh CPU packets only when a bounded output slot is available.
         // No compute dispatch is submitted merely to wait behind a blocked Present.
-        int deliverySlot=delivery?delivery->reserve():-1;
+        unsigned requested=opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier);
+        int deliverySlot=-1;
         std::optional<Captured> frame;
         if(delivery){
             if(auto fresh=producer.take()){
                 if(latestCpu){producer.recycle(std::move(latestCpu->pixels));++cpuSuperseded;++dropped;}
                 latestCpu=std::move(fresh);lastReal=now;
             }
+            if(latestCpu)deliverySlot=delivery->reserve(paused?1u:requested,opt.multiplier==0);
             if(deliverySlot>=0&&latestCpu){frame=std::move(latestCpu);latestCpu.reset();}
             else if(deliverySlot<0&&latestCpu)++deliveryFull;
         }else if(!schedule.pending)frame=producer.take();
-        if(delivery&&deliverySlot>=0&&!frame)delivery->cancel(deliverySlot);
         dropped+=producer.get_skipped();auto newDupes=producer.get_duplicates();duplicates+=newDupes;
         if(newDupes)lastReal=now;
         if(!frame&&!latestCpu&&!schedule.pending&&producer.done())break;
-        if(!frame&&!schedule.pending&&(!delivery||deliverySlot>=0)&&now-lastReal>10s)throw std::runtime_error("No new source frames for 10 seconds.");
+        if(!frame&&!schedule.pending&&!latestCpu&&now-lastReal>10s)throw std::runtime_error("No new source frames for 10 seconds.");
         if(frame){
             bool black=!frame->fingerprint.empty()&&std::all_of(frame->fingerprint.begin(),frame->fingerprint.end(),[](uint8_t x){return x<=2;});
             if(black){if(++blackSamples==1)std::cout<<"CAPTURE WARNING: source sample is black; check target window, capture support and visibility."<<std::endl;}
@@ -1256,7 +1279,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             if(expired)++lateFrames;
             bool repeat=!prior.empty()&&prior==frame->fingerprint&&priorPixels==frame->pixels;
             bool midpointAccepted=false;auto midpointStart=Clock::now();
-            unsigned mode=opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier);
+            unsigned mode=delivery?delivery->admitted(requested):requested;
             if(!delivery&&mode>2)mode=2;
             bool extra=delivery&&(opt.enhance==1||(opt.enhance==2&&work.enhanced));
             p->refine=extra;p->occlusion=extra;p->cacheKernel=opt.fermiCache;
@@ -1346,8 +1369,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto full=producer.get_ring_full(),stale=producer.get_ring_superseded();
             auto arrivals=producer.get_arrivals(),ready=producer.get_ready();
             if(delivery&&(opt.multiplier==0||opt.enhance==2)){
-                double captureRate=captured/seconds;
-                bool pressure=deliveryFull>std::max(5u,captured)||deliveryStats.abandoned||deliveryStats.capacitySkips||deliveryStats.bufferStallMs>cadence||deliveryStats.stale||presentDrops||full;
+                double captureRate=std::max(double(ready),double(captured))/seconds;
+                bool pressure=cpuSuperseded>1||deliveryStats.shedPairs||deliveryStats.abandoned||deliveryStats.capacitySkips||deliveryStats.bufferStallMs>cadence||deliveryStats.stale||presentDrops||full;
                 bool headroom=gpuCount>0&&gpuMs/gpuCount<cadence*0.12&&captured>=3&&realAccepted>=captured*0.8;
                 bool fits=opt.multiplier!=0||triple_fits(captureRate,delivery->refresh_hz());
                 work.update(pressure,headroom,fits);
@@ -1374,7 +1397,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto avg=[](double sum,unsigned count){return count?sum/count:-1.0;};
             if(metricsFile.is_open()){
                 metricsFile<<ms(end-start)/1000.0<<','<<metric.str()<<','<<avg(sourceSubmitMs,captured)<<','<<avg(backCopyMs,attempts)<<','<<avg(midpointCpuMs,fgAttempts)<<','<<avg(realCpuMs,realDispatches)
-                    <<','<<gpuCount<<','<<gpuTimer.missed<<','<<gpuTimer.failed<<','<<gpuTimer.disjointCount<<','<<gpuTimer.pending_count()<<','<<completions.size()<<','<<full<<','<<stale<<','<<realAccepted<<','<<generated<<','<<realAbandoned<<','<<skipCapacity<<','<<skipRepeat<<','<<(forceBlocking?1:0)<<','<<(delivery?1:0)<<','<<deliveryFull<<','<<deliveryStats.stale<<','<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<','<<avg(deliveryPublishMs,deliveryPublished)<<','<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<','<<(delivery?delivery->inflight_ms():0.0)<<','<<(delivery?delivery->busy_slots():0)<<','<<(delivery?delivery->pending_output():0)<<','<<deliveryStats.bufferStalls<<','<<avg(deliveryStats.bufferStallMs,deliveryStats.bufferStalls)<<','<<deliveryStats.capacitySkips<<','<<deliveryStats.midRetries<<','<<(realAccepted?double(presents)/realAccepted:-1.0)<<','<<opt.multiplier<<','<<(delivery?(opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier)):(opt.multiplier==1?1u:2u))<<','<<ow<<','<<oh<<','<<(delivery&&(opt.enhance==1||(opt.enhance==2&&work.enhanced))?1:0)<<','<<(delivery?delivery->refresh_hz():0)<<','<<(delivery&&delivery->is_native()?1:0)<<','<<timestampSamples<<','<<producer.cadence_ms()<<','<<cpuSuperseded<<','<<memory.local<<','<<memory.nonlocal<<','<<memory.localBudget<<','<<memory.capacity<<','<<memory.resident<<','<<memory.shared<<','<<memory.evicted<<','<<(delivery?delivery->allocated_mib():-1)<<','<<deliveryStats.firstGenerated<<','<<deliveryStats.secondGenerated<<','<<deliveryStats.mutexMisses<<','<<deliveryStats.mutexMs<<','<<deliveryStats.producerMutexMisses<<','<<deliveryStats.producerMutexMs<<'\n';
+                    <<','<<gpuCount<<','<<gpuTimer.missed<<','<<gpuTimer.failed<<','<<gpuTimer.disjointCount<<','<<gpuTimer.pending_count()<<','<<completions.size()<<','<<full<<','<<stale<<','<<realAccepted<<','<<generated<<','<<realAbandoned<<','<<skipCapacity<<','<<skipRepeat<<','<<(forceBlocking?1:0)<<','<<(delivery?1:0)<<','<<deliveryFull<<','<<deliveryStats.stale<<','<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<','<<avg(deliveryPublishMs,deliveryPublished)<<','<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<','<<(delivery?delivery->inflight_ms():0.0)<<','<<(delivery?delivery->busy_slots():0)<<','<<(delivery?delivery->pending_output():0)<<','<<deliveryStats.bufferStalls<<','<<avg(deliveryStats.bufferStallMs,deliveryStats.bufferStalls)<<','<<deliveryStats.capacitySkips<<','<<deliveryStats.midRetries<<','<<(realAccepted?double(presents)/realAccepted:-1.0)<<','<<opt.multiplier<<','<<(delivery?(opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier)):(opt.multiplier==1?1u:2u))<<','<<ow<<','<<oh<<','<<(delivery&&(opt.enhance==1||(opt.enhance==2&&work.enhanced))?1:0)<<','<<(delivery?delivery->refresh_hz():0)<<','<<(delivery&&delivery->is_native()?1:0)<<','<<timestampSamples<<','<<producer.cadence_ms()<<','<<cpuSuperseded<<','<<memory.local<<','<<memory.nonlocal<<','<<memory.localBudget<<','<<memory.capacity<<','<<memory.resident<<','<<memory.shared<<','<<memory.evicted<<','<<(delivery?delivery->allocated_mib():-1)<<','<<deliveryStats.firstGenerated<<','<<deliveryStats.secondGenerated<<','<<deliveryStats.mutexMisses<<','<<deliveryStats.mutexMs<<','<<deliveryStats.producerMutexMisses<<','<<deliveryStats.producerMutexMs<<','<<deliveryStats.maxPollGapMs<<','<<deliveryStats.maxFenceAgeMs<<','<<deliveryStats.shedPairs<<'\n';
                 metricsFile.flush();
             }
             std::cout<<std::fixed<<std::setprecision(2)<<"PIPELINE wgcFps="<<arrivals/seconds<<" readyFps="<<ready/seconds<<" captureFps="<<captured/seconds
@@ -1553,7 +1576,7 @@ int wmain(int argc,wchar_t** argv) {
         if(opt.source<0)opt.source=unique_vendor(all,0x1002);
         if(opt.fg<0)opt.fg=unique_vendor(all,0x10de);
         require(static_cast<size_t>(opt.source)<all.size()&&static_cast<size_t>(opt.fg)<all.size(),"Adapter index out of range.");
-        require(opt.source!=opt.fg,"Select two distinct hardware adapters.");
+        require(opt.sameAdapterTest||opt.captureOnly||opt.source!=opt.fg,"Select two distinct hardware adapters.");
         auto const& a=all[opt.source];auto const& b=all[opt.fg];
         require(!(a.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&!(b.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE),"Software adapter not allowed.");
         std::wcout<<L"Source: "<<a.desc.Description<<L"\nFG: "<<b.desc.Description<<L"\n";
