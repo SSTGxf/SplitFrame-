@@ -52,14 +52,20 @@ internal static class DisplayEvidence
         if(mirage.Count==0||mirage.Select(p=>p.Chain).Distinct().Count()!=1){rows.Add("Midpoint correlation unavailable — expected a single Mirage swap chain.");return string.Join(Environment.NewLine,rows);}
         var attempts=Read(trace).Where(r=>Long(r,"pid")==miragePid).Select(r=>new Trace(Long(r,"qpc_begin"),Long(r,"qpc_end"),Long(r,"present_id"),Field(r,"kind"),Field(r,"accepted")=="1")).OrderBy(t=>t.Start).ToArray();
         if(attempts.Length==0){rows.Add("Midpoint correlation unavailable — empty trace.");return string.Join(Environment.NewLine,rows);}
-        var sampled=new Dictionary<long,(long Pixels,long Prev,long Next)>();
+        var sampled=new Dictionary<long,(long Pixels,long Prev,long Next,long Confident,long MotionPixels)>();
         var contentPath=trace+".content.csv";
         if(File.Exists(contentPath))foreach(var row in Read(contentPath)){
             var id=Long(row,"present_id");var pixels=Long(row,"pixels");var prev=Long(row,"different_prev");var next=Long(row,"different_next");
             if(pixels<0||prev<0||next<0||prev>pixels||next>pixels)throw new InvalidDataException("Invalid content evidence.");
-            sampled.Add(id,(pixels,prev,next));
+            long confident=-1,motionPixels=-1;
+            if(row.ContainsKey("confident_pixels")&&row.ContainsKey("motion_pixels")){
+                confident=Long(row,"confident_pixels");motionPixels=Long(row,"motion_pixels");
+                if(confident<0||motionPixels<=0||confident>motionPixels)throw new InvalidDataException("Invalid confidence evidence.");
+            }
+            sampled.Add(id,(pixels,prev,next,confident,motionPixels));
         }
-        var used=new HashSet<long>();int index=0,matched=0,ambiguous=0,midpointShown=0,midpointDropped=0,realShown=0,repeatShown=0,contentShown=0,contentUnique=0;
+        var used=new HashSet<long>();int index=0,matched=0,ambiguous=0,midpointShown=0,midpointDropped=0,realShown=0,repeatShown=0,contentShown=0,contentUnique=0,endpointIdentical=0;
+        long confidentTotal=0,motionTotal=0;
         foreach(var p in mirage.OrderBy(x=>x.Qpc)){
             while(index<attempts.Length&&attempts[index].End<p.Qpc)index++;
             if(index>=attempts.Length||attempts[index].Start>p.Qpc){ambiguous++;continue;}
@@ -73,6 +79,8 @@ internal static class DisplayEvidence
                         contentShown++;
                         // Report a descriptive 1% non-marker RGB difference from each endpoint.
                         if(sample.Prev*100>=sample.Pixels&&sample.Next*100>=sample.Pixels)contentUnique++;
+                        if(sample.Prev==0||sample.Next==0)endpointIdentical++;
+                        if(sample.MotionPixels>0){confidentTotal+=sample.Confident;motionTotal+=sample.MotionPixels;}
                     }
                 }else if(p.Dropped)midpointDropped++;
             }
@@ -80,7 +88,9 @@ internal static class DisplayEvidence
         }
         rows.Add("QPC correlation: "+matched+"/"+mirage.Count+" ETW rows uniquely matched to accepted Mirage calls; "+ambiguous+" unmatched/ambiguous.");
         rows.Add("ETW-displayed correlated frames: "+realShown+" real, "+midpointShown+" midpoint submissions, "+repeatShown+" byte-identical source repeats; "+midpointDropped+" correlated midpoint drops.");
-        rows.Add(contentShown==0?"Displayed midpoint content sampling unavailable — enable Ctrl+F9 markers before measuring.":"Displayed sampled midpoints with >=1% RGB pixels different from each endpoint: "+contentUnique+"/"+contentShown+" (marker region excluded).");
+        rows.Add(contentShown==0?"Displayed midpoint content sampling unavailable — no sampled midpoint correlated with display.":"Displayed sampled midpoints with >=1% RGB pixels different from each endpoint: "+contentUnique+"/"+contentShown+" (marker region excluded).");
+        if(contentShown>0)rows.Add("Displayed sampled midpoints identical to an endpoint: "+endpointIdentical+"/"+contentShown+".");
+        if(motionTotal>0)rows.Add("Motion-confidence coverage of correlated samples: "+(100.0*confidentTotal/motionTotal).ToString("0.0",CultureInfo.InvariantCulture)+"% (remaining pixels use endpoint or optional blend fallback).");
         rows.Add("A midpoint submission may contain fallback pixels; content differences do not establish correct motion or physical monitor scanout.");
         return string.Join(Environment.NewLine,rows);
     }

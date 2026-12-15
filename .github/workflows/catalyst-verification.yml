@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
     paths:
+      - src/**
+      - CMakeLists.txt
       - .catalyst/warp-verification.json
       - .github/workflows/catalyst-verification.yml
   workflow_dispatch:
@@ -27,10 +29,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Compare v0.4.4.1 versus current revision (WARP only)
+      - name: Compare v0.4.5.1 versus current revision (WARP only)
         shell: pwsh
         run: |
-          python catalyst/catalyst.py --repo splitframe --baseline 629c4fae1aa4b603c5eab1753be160efb8c1415c --candidate "${{ github.sha }}" --config splitframe/.catalyst/warp-verification.json --report regression.json --text
+          python catalyst/catalyst.py --repo splitframe --baseline b859bf72af98996bb24f9d63a771b7c0138a6cd3 --candidate "${{ github.sha }}" --config splitframe/.catalyst/warp-verification.json --report regression.json --text
       - uses: actions/upload-artifact@v4
         if: always()
         with:

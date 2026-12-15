@@ -86,8 +86,15 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
             imageOut[id.xy]=tagged(lerp(a,b,0.5).rgb,p);
             return;
         }
+        // Optional temporal fallback. This is blending, not motion reconstruction.
+        if(padding.y!=0){
+            float3 a=prevImage.Load(int3(p,0)).rgb;
+            float3 b=nextImage.Load(int3(p,0)).rgb;
+            imageOut[id.xy]=tagged(lerp(a,b,0.5),p);
+            return;
+        }
     }
-    // Real and low-confidence frames only need one input fetch.
+    // Real and conservative low-confidence frames only need one input fetch.
     imageOut[id.xy]=tagged(nextImage.Load(int3(p,0)).rgb,p);
 }
 

@@ -39,6 +39,9 @@ public sealed class Profile
     public int HudCorner {get;set;} = 1;
     public bool FastLegacy {get;set;}
     public bool Dedupe {get;set;}
+    public bool DynamicUpload {get;set;}
+    public bool BlockingPresent {get;set;}
+    public bool BlendFallback {get;set;}
     public bool Auto {get;set;}
     public override string ToString() => Name;
 }
@@ -106,7 +109,7 @@ internal sealed class Studio : Form
 
     public Studio(bool startTray)
     {
-        Text="SplitFrame Studio • Mirage v0.4.5.1";
+        Text="SplitFrame Studio • Mirage v0.4.5.2";
         Size=new Size(1180,790); MinimumSize=new Size(900,650); StartPosition=FormStartPosition.CenterScreen;
         BackColor=Bg;ForeColor=TextColor;Font=new Font("Segoe UI",10);
         Directory.CreateDirectory(root);LoadPrefs();
@@ -304,6 +307,12 @@ internal sealed class Studio : Form
                 break;
             }
             case "export":Export();break;
+            case "evidenceFolder":
+                try{
+                    var dir=sessionTrace is null?Path.Combine(root,"verification"):Path.GetDirectoryName(sessionTrace)!;
+                    Directory.CreateDirectory(dir);Process.Start(new ProcessStartInfo(dir){UseShellExecute=true});
+                }catch(Exception e){WebToast("Evidence folder unavailable: "+e.Message);}
+                break;
             case "verifyDisplay":await VerifyDisplay();break;
             case "folder":Process.Start(new ProcessStartInfo(root){UseShellExecute=true});break;
             case "swap":{
@@ -339,6 +348,9 @@ internal sealed class Studio : Form
                             case "hudCorner":p.HudCorner=Math.Clamp(n,0,3);break;
                             case "fastLegacy":p.FastLegacy=on;break;
                             case "dedupe":p.Dedupe=on;break;
+                            case "dynamicUpload":p.DynamicUpload=on;break;
+                            case "blockingPresent":p.BlockingPresent=on;break;
+                            case "blendFallback":p.BlendFallback=on;break;
                             case "profileAuto":p.Auto=on;break;
                         }break;
                 }SavePrefs();break;
@@ -589,14 +601,18 @@ internal sealed class Studio : Form
     {
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
-        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");args.AddRange(new[]{"--hud-scale",Math.Clamp(p.HudScale,50,150).ToString(),"--hud-opacity",Math.Clamp(p.HudOpacity,35,100).ToString(),"--hud-corner",Math.Clamp(p.HudCorner,0,3).ToString()});if(p.FastLegacy&&!p.ExperimentalPresent)args.Add("--fast-legacy");if(p.Dedupe)args.Add("--dedupe");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
+        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");args.AddRange(new[]{"--hud-scale",Math.Clamp(p.HudScale,50,150).ToString(),"--hud-opacity",Math.Clamp(p.HudOpacity,35,100).ToString(),"--hud-corner",Math.Clamp(p.HudCorner,0,3).ToString()});if(p.FastLegacy&&!p.ExperimentalPresent)args.Add("--fast-legacy");if(p.Dedupe)args.Add("--dedupe");if(p.DynamicUpload)args.Add("--dynamic-upload");if(p.BlockingPresent)args.Add("--blocking-present");if(p.BlendFallback)args.Add("--blend-fallback");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
         targetPid=w.Pid;manualProfile=new Profile{Name=p.Name,Quality=p.Quality,Exe=w.Exe};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";lastMetricAt=null;UpdateMetrics(null);
         csv.Add("utc,captured_consumed_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height,wgc_arrivals_fps,source_ready_fps");
         try{
             string eventName=@"Local\SplitFrame.Stop."+Guid.NewGuid().ToString("N");
-            var dir=Path.Combine(root,"verification",Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
-            sessionTrace=Path.Combine(dir,"mirage-present.csv");args.AddRange(new[]{"--present-trace",sessionTrace});
+            sessionTrace=null;
             displayVerification="Unavailable — run a 20-second display verification during gameplay.";
+            try{
+                var dir=Path.Combine(root,"verification",Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
+                sessionTrace=Path.Combine(dir,"mirage-present.csv");args.AddRange(new[]{"--present-trace",sessionTrace});
+                Append("Automatic session evidence: "+dir);
+            }catch(Exception e){Append("Session evidence unavailable: "+e.Message);}
             stopEvent=new EventWaitHandle(false,EventResetMode.ManualReset,eventName);
             args.AddRange(new[]{"--stop-event",eventName});
             Run(args,false);
