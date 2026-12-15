@@ -10,13 +10,14 @@ $monitor=(Resolve-Path (Join-Path $Bin 'PresentMon.exe')).Path
 $game=@(Get-Process -Name $GameProcess | Where-Object MainWindowHandle -ne 0)
 if($game.Count -ne 1 -or $Source -eq $Fg){throw 'Select one visible game and two different adapter indices.'}
 $folder=(New-Item -ItemType Directory -Path ("SplitFrame-"+(Get-Date -Format yyyyMMdd-HHmmss))).FullName
-foreach($test in 'baseline','capture','real','auto','triple','same'){
+foreach($test in 'baseline','capture','real','auto','auto720','triple','same'){
     $game[0].Refresh()
     if($game[0].HasExited){throw 'Game closed.'}
     $prefix=Join-Path $folder $test
     $target=if($test -eq 'same'){$Source}else{$Fg}
     $mult= switch($test){real {1} triple {3} default {0}}
-    $options=@('--source',$Source,'--fg',$target,'--hwnd',$game[0].MainWindowHandle.ToInt64(),'--duration',$Seconds,'--quality',0,'--base-fps',60,'--transfer-height',540,'--multiplier',$mult,'--fermi-native','--present-trace',"$prefix.csv")
+    $height=if($test -eq 'auto720'){720}else{540}
+    $options=@('--source',$Source,'--fg',$target,'--hwnd',$game[0].MainWindowHandle.ToInt64(),'--duration',$Seconds,'--quality',0,'--base-fps',60,'--transfer-height',$height,'--multiplier',$mult,'--fermi-native','--present-trace',"$prefix.csv")
     if($test -eq 'same'){$options+='--same-adapter-test'}
     if($test -eq 'capture'){$options+='--capture-only'}
     Write-Host "Recording $test"

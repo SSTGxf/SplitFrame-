@@ -28,7 +28,7 @@ internal static class DisplayEvidence
         return a.Length<3?"unavailable":(1000/a.Average()).ToString("0.0",CultureInfo.InvariantCulture)+" FPS ("+a.Length+" intervals)";
     }
     static string Ms(double[] a)=>a.Length==0?"unavailable":a.OrderBy(x=>x).ElementAt((int)Math.Ceiling(a.Length*.95)-1).ToString("0.0",CultureInfo.InvariantCulture)+" ms";
-    public static string Analyze(string raw,string trace,int miragePid,int gamePid)
+    public static string Analyze(string raw,string trace,int miragePid,int gamePid,Action<string,double,double,int>? record=null)
     {
         var map=new Dictionary<int,List<Present>>{{miragePid,new()},{gamePid,new()}};
         foreach(var row in Read(raw)){
@@ -45,6 +45,8 @@ internal static class DisplayEvidence
             foreach(var chain in chains){
                 var p=chain.ToArray();var shown=p.Where(Displayed).ToArray();
                 var delta=shown.Select(x=>x.Delta).Where(x=>double.IsFinite(x)&&x>0).ToArray();
+                if(chains.Length==1&&delta.Length>=3)
+                    record?.Invoke(label,1000.0/delta.Average(),delta.OrderBy(x=>x).ElementAt((int)Math.Ceiling(delta.Length*.95)-1),delta.Length);
                 rows.Add(label+" "+chain.Key+": presented "+Rate(p.Select(x=>x.PresentDelta))+", displayed "+Rate(delta)+", display P95 interval "+Ms(delta)+", present-to-display P95 "+Ms(shown.Select(x=>x.Until).ToArray())+", ETW dropped "+p.Count(x=>x.Dropped)+"/"+p.Length+", unknown display "+p.Count(x=>!x.Dropped&&!Displayed(x)));
             }
         }

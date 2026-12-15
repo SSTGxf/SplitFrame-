@@ -1,4 +1,16 @@
-# SplitFrame Studio / Mirage v0.5.0 (experimental)
+# SplitFrame Studio / Mirage v0.5.1 (experimental)
+
+## v0.5.1 — Refresh-aware frame delivery
+
+Use the RX 5700 XT as source and the GTX 570 for FG. Select Fermi Native and Adaptive. Start with Performance, 540p, enhancement off, and a borderless game. Preserve the same display routing and sync settings between runs.
+
+- Native 2× and 3× now set ceilings. A fractional refresh budget reserves one real presentation per source and limits interpolation before dispatch. At 40 source FPS on 60 Hz the budget allows about 20 intermediate frames per second. Auto can use selected third phases at 21–29 FPS. A saturation band and the existing promotion/demotion delays limit oscillation. Pending real frames take precedence when overdue. Legacy VSync counts time spent in Present toward the spacing interval.
+- Skipped texture events share a flush. Reuse still requires individual completion. Capture retains one latest packet. Under light pressure the readback throttle avoids narrowly missing slow source arrivals. Adaptive transfer uses observed cadence and actual stalls. The comparison script adds a 720p Auto pass alongside 540p.
+- Restore minimized windows to resume. A stalled capture attempts one restart. A Windows fullscreen signal during a stall prompts a borderless retry. The signal is a hint, not a definitive test. Studio allows a longer graceful exit on target loss. A closed target alone cannot prove a crash.
+- Settings → Automatic display check is optional and off by default. A 20-second PresentMon run starts four seconds after launch. ETW requires access and valid intervals. Enabled telemetry includes numeric displayed FPS and P95 interval summaries only for a single chain per process. Raw ETW files stay local. Engine errors use fixed categories or HRESULT codes. PCIe generation codes and lane counts are startup snapshots when available, zero means unknown.
+- Native metrics add dispatch attempts, avoided phases, missed deadlines, rejected phases, wasted phases, delivery percentage and P95 intervals between successful Present returns. Efficiency uses accepted / (accepted + wasted) within each reporting interval. Use summed counts for a session. A negative value means unavailable. Present return intervals cannot establish display timing.
+
+Validate with the same game scene for at least 60 seconds. Compare source-ready rate, game ETW rate, displayed Mirage rate, dropped frames, display P95 and wasted phases. WARP tests exercise scheduling and resource lifetimes. Physical improvements remain unverified.
 
 ## v0.5.0 — Fermi Native delivery and diagnostics
 

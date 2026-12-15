@@ -2,7 +2,13 @@
 // Included after the D3D11, Options, Clock and window helpers in main.cpp.
 struct DeliveryStats {
     unsigned accepted=0,midpoints=0,real=0,rejected=0,attempts=0,abandoned=0,realRejected=0,retries=0,stale=0,pairs=0,gpuWaits=0,capacitySkips=0,midRetries=0,bufferStalls=0;
-    double maxPollGapMs=0,maxFenceAgeMs=0;unsigned shedPairs=0;
+    double maxPollGapMs=0,maxFenceAgeMs=0;unsigned shedPairs=0,deadlineMisses=0,failedPhases=0;
+    std::vector<double> intervals;
+    double p95(){
+        if(intervals.empty())return -1;
+        std::sort(intervals.begin(),intervals.end());
+        return intervals[(intervals.size()*95-1)/100];
+    }
     double presentMs=0,copyMs=0,ageMs=0,gpuWaitMs=0,bufferStallMs=0;
     unsigned firstGenerated=0,secondGenerated=0,mutexMisses=0,producerMutexMisses=0;
     double mutexMs=0,producerMutexMs=0;
@@ -90,7 +96,11 @@ class FrameDelivery {
     std::ofstream nativeTrace;
     unsigned nativeCount()const{unsigned n=0;for(auto const& i:nativeImages)if(i.state)++n;return n;}
     Clock::time_point previousPoll{};
+    Clock::time_point lastReturn{};
+    bool flushRetired=false;
     void native_poll(){
+        // Batch events from skipped images. No pending image can be reused.
+        if(flushRetired){fg.ctx->Flush();flushRetired=false;}
         auto tick=Clock::now();
         if(previousPoll!=Clock::time_point{})stats.maxPollGapMs=std::max(stats.maxPollGapMs,ms(tick-previousPoll));
         previousPoll=tick;
@@ -101,7 +111,7 @@ class FrameDelivery {
     void native_retire(NativeImage& i){
         // End is issued immediately after the last texture read/write, BEFORE Present.
         // On skipped frames it follows the producer copy already queued on this context.
-        if(!i.buffer.pending){i.buffer.submit(fg);fg.ctx->Flush();}i.state=3;
+        if(!i.buffer.pending){i.buffer.submit(fg);flushRetired=true;}i.state=3;
     }
     void native_clear(){
         for(auto& i:nativeImages)if(i.state==2){if(i.phase)++stats.stale;else ++stats.abandoned;native_retire(i);}
@@ -127,7 +137,14 @@ class FrameDelivery {
         bool sync=opt.vsync&&!opt.fastLegacy;
         auto spacing=std::chrono::microseconds(sync?nativeRefreshUs:1000);
         auto due=std::max(i.due,nativeLastAccepted+spacing);
-        if(!real&&(now>=i.deadline||phase_expired(std::chrono::duration_cast<std::chrono::microseconds>(now-i.due).count(),i.step,newer))){++stats.stale;native_retire(i);return;}
+        // Compare with the usable slot, but never displace the associated real frame.
+        auto late=std::chrono::duration_cast<std::chrono::microseconds>(now-due).count();
+        bool realDue=false;
+        if(!real)for(auto const& q:nativeImages)
+            if(q.state==2&&!q.phase&&q.source==i.source&&now>=q.due)realDue=true;
+        if(!real&&(now>=i.deadline||realDue||phase_expired(late,i.step,newer))){
+            ++stats.stale;++stats.deadlineMisses;native_retire(i);return;
+        }
         if(now<due||!i.buffer.poll(fg))return;
         bool ready=!capacity||WaitForSingleObject(capacity,0)==WAIT_OBJECT_0;
         if(!ready&&now<i.deadline)return;
@@ -150,7 +167,12 @@ class FrameDelivery {
         if(!nativeBlocking&&(hr==DXGI_ERROR_INVALID_CALL||hr==DXGI_ERROR_UNSUPPORTED||hr==E_INVALIDARG)){nativeBlocking=true;std::cout<<"FERMI NATIVE: driver requires blocking Present."<<std::endl;}
         else if(FAILED(hr)&&hr!=DXGI_ERROR_WAS_STILL_DRAWING)check_hresult(hr);
         if(hr==S_OK){
-            nativeLastAccepted=Clock::now();++stats.accepted;
+            auto returned=Clock::now();
+            if(lastReturn!=Clock::time_point{}&&stats.intervals.size()<4096)
+                stats.intervals.push_back(ms(returned-lastReturn));
+            lastReturn=returned;
+            // Blocking VSync already consumed part or all of this slot.
+            nativeLastAccepted=sync?before:returned;++stats.accepted;
             if(real)++stats.real;else{++stats.midpoints;if(i.phase==1)++stats.firstGenerated;else ++stats.secondGenerated;}
             for(auto& q:nativeImages)if(q.state==2&&q.source==i.source&&native_order(q.phase)>native_order(i.phase))
                 q.due=std::max(q.due,nativeLastAccepted+std::chrono::microseconds(i.step));
@@ -158,7 +180,7 @@ class FrameDelivery {
         }else{
             ++stats.rejected;
             if(real){++stats.realRejected;if(++i.retries<3&&now<i.deadline){++stats.retries;i.due=Clock::now()+2ms;}else{++stats.abandoned;native_retire(i);}}
-            else native_retire(i);
+            else {++stats.failedPhases;native_retire(i);}
         }
         stats.blocking=nativeBlocking;
     }
@@ -363,6 +385,11 @@ public:
         if(native)for(auto const& i:nativeImages)if(i.buffer.image)out.push_back(i.buffer.image.as<IDXGIResource>());
         // Shared textures are owned by two threads; do not read mutable slots from here.
     }
+    bool overdue_real()const{
+        if(native)for(auto const& i:nativeImages)
+            if(i.state==2&&!i.phase&&i.due<=Clock::now())return true;
+        return false;
+    }
     unsigned refresh_hz()const{return refreshHz.load();}
     UINT planes()const{return atlasPlanes;}
     unsigned busy_slots()const{if(native)return nativeCount();unsigned n=0;for(auto const& s:slots)if(s.state.load()!=0)++n;return n;}
@@ -440,7 +467,7 @@ public:
         auto& s=slots[i];s.source=source;s.midpoint=midpoint;s.second=second;s.repeat=repeat;s.marker=marker;s.halfUs=half;s.capture=capture;s.published=Clock::now();s.epoch=epoch.load();
         fg.ctx->Flush();check_hresult(s.shared.writer->ReleaseSync(1));s.locked=false;s.state.store(2,std::memory_order_release);
     }
-    void set_visible(bool v){visible=v;++epoch;if(native&&!v)native_clear();}
+    void set_visible(bool v){visible=v;++epoch;if(native&&!v){native_clear();lastReturn={};}}
     DeliveryStats take_stats(){std::lock_guard lock(mutex);auto result=stats;stats=DeliveryStats{};stats.blocking=result.blocking;return result;}
     void check_failure(){std::lock_guard lock(mutex);if(failure)std::rethrow_exception(failure);}
     // Exercises the actual native allocator, publication and retirement without

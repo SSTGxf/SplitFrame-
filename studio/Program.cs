@@ -59,6 +59,7 @@ public sealed class Preferences
     public bool MinimizeToTray {get;set;} = true;
     public bool StartWithWindows {get;set;}
     public bool TelemetryUpload {get;set;}
+    public bool AutoDisplayCheck {get;set;}
 }
 internal sealed record Adapter(int Index,string Label,string Identity)
 {
@@ -157,7 +158,7 @@ internal sealed class Studio : Form
 
     public Studio(bool startTray)
     {
-        Text="SplitFrame Studio • Mirage v0.5.0";
+        Text="SplitFrame Studio • Mirage v0.5.1";
         Size=new Size(1180,790); MinimumSize=new Size(900,650); StartPosition=FormStartPosition.CenterScreen;
         BackColor=Bg;ForeColor=TextColor;Font=new Font("Segoe UI",10);
         Directory.CreateDirectory(root);LoadPrefs();if(prefs.TelemetryUpload)uploadStatus="Ready — finish a session";
@@ -304,7 +305,7 @@ internal sealed class Studio : Form
             lastSessionGame=manualProfile?.Name,lastSessionQuality=manualProfile?.Quality,lastSampleAt=lastMetricAt?.ToLocalTime().ToString("HH:mm:ss"),
             telemetryFrozen=metrics.Length>0&&(worker==null||diagnostic),
             auto=prefs.Auto,startup=prefs.StartWithWindows,minimize=prefs.MinimizeToTray,
-            telemetryUpload=prefs.TelemetryUpload,uploadStatus,uploading,
+            autoDisplayCheck=prefs.AutoDisplayCheck,telemetryUpload=prefs.TelemetryUpload,uploadStatus,uploading,
             sourceIndex=Index(si),fgIndex=Index(fi),activeSourceIndex,activeFgIndex
         }};
         try{web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(payload,jsonOptions));}catch(InvalidOperationException){}catch(System.Runtime.InteropServices.COMException){}
@@ -376,6 +377,7 @@ internal sealed class Studio : Form
                 bool on=v=="true";int.TryParse(v,out int n);
                 switch(key){
                     case "auto":prefs.Auto=on;break;
+                    case "autoDisplayCheck":prefs.AutoDisplayCheck=on;break;
                     case "telemetryUpload":ToggleTelemetry(on);break;
                     case "minimize":prefs.MinimizeToTray=on;break;
                     case "startup":
@@ -660,8 +662,13 @@ internal sealed class Studio : Form
         if(w is null){Append("Start the game first, in windowed or borderless mode.");ShowPage("Games");return;}
         StartGame(p,w);
     }
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool IsIconic(IntPtr window);
     void StartGame(Profile p,GameWindow w)
     {
+        if(IsIconic(new IntPtr(w.Handle))){
+            suppressedPid=w.Pid;WebToast("Restore the game window and use Borderless or Windowed mode before enabling FG.");return;
+        }
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
         if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");args.AddRange(new[]{"--hud-scale",Math.Clamp(p.HudScale,50,150).ToString(),"--hud-opacity",Math.Clamp(p.HudOpacity,35,100).ToString(),"--hud-corner",Math.Clamp(p.HudCorner,0,3).ToString()});if(p.FastLegacy&&!p.ExperimentalPresent)args.Add("--fast-legacy");if(p.Dedupe)args.Add("--dedupe");if(p.DynamicUpload)args.Add("--dynamic-upload");if(p.BlockingPresent)args.Add("--blocking-present");if(p.SerialDelivery)args.Add("--serial-delivery");if(p.FermiNative&&!p.SerialDelivery)args.Add("--fermi-native");if(p.FermiCache)args.Add("--fermi-cache");if(p.BlendFallback)args.Add("--blend-fallback");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString(),"--multiplier",Math.Clamp(p.Mult,0,3).ToString(),"--output-height",p.OutputHeight.ToString(),"--enhance",Math.Clamp(p.Enhance,0,2).ToString()});
@@ -686,6 +693,7 @@ internal sealed class Studio : Form
             stopEvent=new EventWaitHandle(false,EventResetMode.ManualReset,eventName);
             args.AddRange(new[]{"--stop-event",eventName});
             Run(args,false);
+            if(prefs.AutoDisplayCheck&&worker is Process live)_=CheckAfterWarmup(live);
         }catch(Exception e){Append("Session initialization failed: "+e.Message);}
         if(worker==null){targetPid=0;stopEvent?.Dispose();stopEvent=null;}
     }
@@ -709,7 +717,7 @@ internal sealed class Studio : Form
             p=new Process{StartInfo=info,EnableRaisingEvents=true};
             var session=test?null:activeTelemetry;
             p.OutputDataReceived+=(_,e)=>{session?.CaptureLine(e.Data);Dispatch(p,e.Data);};
-            p.ErrorDataReceived+=(_,e)=>{session?.CaptureLine(e.Data);Dispatch(p,e.Data);};
+            p.ErrorDataReceived+=(_,e)=>{session?.RecordError(e.Data);Dispatch(p,e.Data);};
             p.Exited+=(_,_)=>{try{p.WaitForExit();}catch(InvalidOperationException){}if(!closing&&IsHandleCreated)try{BeginInvoke(new Action(()=>Ended(p)));}catch(InvalidOperationException){}};
             p.Start();worker=p;diagnostic=test;p.BeginOutputReadLine();p.BeginErrorReadLine();Append(test?"Diagnostic started.":"Mirage starting.");
         }catch(Exception e){p?.Dispose();worker=null;if(!test)FinishTelemetry(null,"start-failed");Append("Engine start failed: "+e.Message);}
@@ -719,6 +727,10 @@ internal sealed class Studio : Form
     {
         if(line is null||closing||!IsHandleCreated)return;
         try{BeginInvoke(new Action(()=>{if(worker!=p)return;if(line.StartsWith("MEMORY FG "))memoryEvidence=line;if(line.StartsWith("FERMI STAGES "))fermiEvidence=line;if(line.StartsWith("METRIC ")&&!diagnostic){var sample=line[7..];var fields=sample.Split(',');if(fields.Length!=26||fields.Any(x=>!double.TryParse(x,NumberStyles.Float,CultureInfo.InvariantCulture,out double n)||!double.IsFinite(n)))return;lastMetric=sample;lastMetricAt=DateTimeOffset.UtcNow;csv.Add(lastMetricAt.Value.ToString("O")+","+lastMetric);if(csv.Count>36001)csv.RemoveAt(1);UpdateMetrics(lastMetric);}else if(line.StartsWith("BENCH ")){Append("Benchmark (width,height,transfer ms,compute+readback ms,payload MB/s): "+line[6..]);}else Append(line);}));}catch(InvalidOperationException){}
+    }
+    async Task CheckAfterWarmup(Process live){
+        await Task.Delay(4000);
+        if(!closing&&worker==live&&prefs.AutoDisplayCheck&&!verifying)await VerifyDisplay();
     }
     async Task VerifyDisplay()
     {
@@ -743,7 +755,11 @@ internal sealed class Studio : Form
                 if(proc.ExitCode!=0||!File.Exists(raw))throw new InvalidOperationException("PresentMon capture failed: "+(error+output).Trim());
                 await Task.Delay(1500,cancel.Token);
                 if(worker!=running||sessionTrace!=trace)throw new InvalidOperationException("Mirage session changed during capture.");
-                var result=await Task.Run(()=>DisplayEvidence.Analyze(raw,trace,mid,gid),cancel.Token);
+                var samples=new List<(string Label,double Fps,double P95,int Count)>();
+                var result=await Task.Run(()=>DisplayEvidence.Analyze(raw,trace,mid,gid,
+                    (label,fps,p95,n)=>samples.Add((label,fps,p95,n))),cancel.Token);
+                if(worker!=running||sessionTrace!=trace)return;
+                foreach(var sample in samples)activeTelemetry?.RecordDisplay(sample.Label,sample.Fps,sample.P95,sample.Count);
                 File.WriteAllText(Path.Combine(folder,"summary.txt"),result);
                 displayVerification=result;Append(result);Append("Display evidence: "+folder);
             }finally{if(!proc.HasExited){try{proc.Kill(true);await proc.WaitForExitAsync();}catch(InvalidOperationException){}}}
@@ -757,17 +773,18 @@ internal sealed class Studio : Form
         int code=p.ExitCode;bool wasDiag=diagnostic;int pid=targetPid;
         worker=null;targetPid=0;diagnostic=false;p.Dispose();stopEvent?.Dispose();stopEvent=null;
         if(!wasDiag){if(pid!=0)suppressedPid=pid;FinishTelemetry(code,"engine-exited");}
+        if(code!=0&&!wasDiag)WebToast("Mirage stopped. Check the engine log, restore the game window and try Borderless or Windowed mode.");
         Append((wasDiag?"Diagnostic":"Mirage")+" exited with code "+code+".");
         RefreshStatus();
     }
-    void Stop(bool suppress)
+    void Stop(bool suppress,bool targetLost=false)
     {
         if(worker is not Process p)return;
         verificationCancel?.Cancel();
         if(suppress&&targetPid!=0)suppressedPid=targetPid;
-        bool wasDiag=diagnostic;int? code=null;string reason="stopped";
+        bool wasDiag=diagnostic;int? code=null;string reason=targetLost?"target-closed":"stopped";
         worker=null;targetPid=0;diagnostic=false;
-        try{if(!p.HasExited){if(stopEvent!=null)stopEvent.Set();else p.CloseMainWindow();if(!p.WaitForExit(1500)){reason="forced-stop";p.Kill(true);p.WaitForExit(1500);}}if(p.HasExited){p.WaitForExit();code=p.ExitCode;}}catch(Exception e){reason="stop-error";Append("Stop: "+e.Message);}
+        try{if(!p.HasExited){if(stopEvent!=null)stopEvent.Set();else p.CloseMainWindow();if(!p.WaitForExit(targetLost?4500:2000)){reason=targetLost?"target-closed-forced-stop":"forced-stop";p.Kill(true);p.WaitForExit(1500);}}if(p.HasExited){p.WaitForExit();code=p.ExitCode;}}catch(Exception e){reason="stop-error";Append("Stop: "+e.Message);}
         if(!wasDiag)FinishTelemetry(code,reason);
         p.Dispose();stopEvent?.Dispose();stopEvent=null;Append("Mirage stopped.");RefreshStatus();
     }
@@ -776,7 +793,12 @@ internal sealed class Studio : Form
         if(closing)return;
         RefreshWindows();PushWeb();
         if(suppressedPid!=0&&!windows.Any(w=>w.Pid==suppressedPid))suppressedPid=0;
-        if(worker!=null&&!diagnostic&&targetPid!=0&&!windows.Any(w=>w.Pid==targetPid)){Stop(false);return;}
+        if(worker!=null&&!diagnostic&&targetPid!=0&&!windows.Any(w=>w.Pid==targetPid)){
+            // A minimized or transitioning game may temporarily have no window.
+            try{using var game=Process.GetProcessById(targetPid);if(!game.HasExited)return;}
+            catch(ArgumentException){}catch(InvalidOperationException){}
+            Stop(false,true);return;
+        }
         if(worker==null&&!busy)_=TryUpload();
         if(worker!=null||busy||!prefs.Auto)return;
         foreach(var p in prefs.Games.Where(x=>x.Auto)){

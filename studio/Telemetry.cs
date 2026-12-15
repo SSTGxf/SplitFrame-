@@ -19,10 +19,26 @@ internal sealed class TelemetrySession
     readonly string id=DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'",System.Globalization.CultureInfo.InvariantCulture)+"-"+Guid.NewGuid().ToString("N");
     int finished;
     internal TelemetrySession(string tracePath,object snapshot){trace=tracePath;settings=snapshot;}
+    internal void RecordDisplay(string label,double fps,double p95,int intervals){
+        if((label!="Game"&&label!="Mirage")||!double.IsFinite(fps)||!double.IsFinite(p95)||intervals<3)return;
+        CaptureLine(FormattableString.Invariant($"ETW {label} displayedFps={fps:F2} p95Ms={p95:F2} intervals={intervals}"));
+    }
+    internal void RecordError(string? line){
+        if(string.IsNullOrWhiteSpace(line))return;
+        // Never upload arbitrary stderr, driver text, filenames or window titles.
+        var hr=System.Text.RegularExpressions.Regex.Match(line,@"^Mirage HRESULT 0x([0-9a-fA-F]{1,8}):");
+        string code=hr.Success?"hresult-"+hr.Groups[1].Value:
+            line.Contains("Source hidden or minimized")?"window-hidden":
+            line.Contains("No new source frames")?"capture-timeout":
+            line.Contains("Selected FG output")?"output-unavailable":
+            line.Contains("Windows Graphics Capture unsupported")?"capture-unsupported":
+            line.Contains("distinct hardware adapters")?"adapter-selection":"engine-error";
+        CaptureLine("ENGINE ERROR "+code);
+    }
     internal void CaptureLine(string? line)
     {
         if(line==null||line.Length>4096)return;
-        string[] prefixes={"PIPELINE ","DELIVERY STATUS ","MEMORY FG ","FERMI STAGES ","FG CONTENT ","MODE requested=","FABRIC upload=","PRESENT ","SCHEDULER ","DELIVERY ","FERMI NATIVE:","CAPTURE WARNING:","RESIZE ","OUTPUT ROUTE "};
+        string[] prefixes={"ETW ","PCIE ","ENGINE ERROR ","PIPELINE ","DELIVERY STATUS ","MEMORY FG ","FERMI STAGES ","FG CONTENT ","MODE requested=","FABRIC upload=","PRESENT ","SCHEDULER ","DELIVERY ","FERMI NATIVE:","CAPTURE WARNING:","RESIZE ","OUTPUT ROUTE "};
         if(!prefixes.Any(p=>line.StartsWith(p,StringComparison.Ordinal)))return;
         // No arbitrary file paths or URI-bearing strings. Output route may include a
         // Windows display device path: redact it rather than exporting device identifiers.
@@ -74,7 +90,7 @@ internal sealed class TelemetrySession
             }
             var ended=DateTimeOffset.UtcNow;
             File.WriteAllText(Path.Combine(tmp,"manifest.json"),JsonSerializer.Serialize(new{
-                schema=1,sessionId=id,version="0.5.0",startedUtc=started,endedUtc=ended,durationSeconds=(ended-started).TotalSeconds,
+                schema=1,sessionId=id,version="0.5.1",startedUtc=started,endedUtc=ended,durationSeconds=(ended-started).TotalSeconds,
                 exitCode,reason,settings,files
             },new JsonSerializerOptions{WriteIndented=true}));
             Directory.Move(tmp,final);return final;
