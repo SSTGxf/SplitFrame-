@@ -327,8 +327,10 @@ public:
         size_t i=0;while(std::find(queue.begin(),queue.end(),i)!=queue.end())++i;
         D3D11_BOX box{0,0,0,iw,ih,1};
         if(scaled){
-            g.ctx->CopySubresourceRegion(scaleIn.get(),0,0,0,0,input,0,&box);
-            ID3D11ShaderResourceView* view=scaleView.get();ID3D11UnorderedAccessView* out=scaleWrite.get();
+            com_ptr<ID3D11ShaderResourceView> direct;
+            if(d.Width==iw&&d.Height==ih&&(d.BindFlags&D3D11_BIND_SHADER_RESOURCE))g.dev->CreateShaderResourceView(input,nullptr,direct.put());
+            if(!direct)g.ctx->CopySubresourceRegion(scaleIn.get(),0,0,0,0,input,0,&box);
+            ID3D11ShaderResourceView* view=direct?direct.get():scaleView.get();ID3D11UnorderedAccessView* out=scaleWrite.get();
             ID3D11Buffer* cb=scaleConstants.get();g.ctx->CSSetConstantBuffers(0,1,&cb);
             g.ctx->CSSetShaderResources(3,1,&view);g.ctx->CSSetUnorderedAccessViews(2,1,&out,nullptr);
             g.ctx->CSSetShader(scaleShader.get(),nullptr,0);g.ctx->Dispatch((w+15)/16,(h+7)/8,1);
@@ -349,7 +351,8 @@ public:
         if(!recycled.empty()){f.pixels=std::move(recycled.back());recycled.pop_back();}
         size_t pitch=size_t(w)*4;
         f.pixels.resize(pitch*h);
-        for(UINT y=0;y<h;++y)std::memcpy(f.pixels.data()+y*pitch,static_cast<uint8_t*>(m.pData)+size_t(y)*m.RowPitch,pitch);
+        if(m.RowPitch==pitch)std::memcpy(f.pixels.data(),m.pData,pitch*h);
+        else for(UINT y=0;y<h;++y)std::memcpy(f.pixels.data()+y*pitch,static_cast<uint8_t*>(m.pData)+size_t(y)*m.RowPitch,pitch);
         f.fingerprint.reserve(32*18*3);
         for(UINT y=0;y<18;++y)for(UINT x=0;x<32;++x){
             auto p=f.pixels.data()+size_t(y*h/18)*pitch+size_t(x*w/32)*4;
@@ -410,7 +413,7 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
 struct Options {
     bool list=false,test=false,warp=false,automatic=false,fullscreen=false,sameMonitor=false;
     int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720;
-    bool overlay=false,vsync=false,hud=false,legacyPresent=false;
+    bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false;
     int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent;
@@ -429,6 +432,8 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--transfer-height")o.transferHeight=integer();
         else if(a==L"--overlay")o.overlay=true;
         else if(a==L"--hud")o.hud=true;
+        else if(a==L"--fast-legacy"){o.fastLegacy=true;o.legacyPresent=true;}
+        else if(a==L"--dedupe")o.dedupe=true;
         else if(a==L"--hud-scale")o.hudScale=integer();
         else if(a==L"--hud-opacity")o.hudOpacity=integer();
         else if(a==L"--hud-corner")o.hudCorner=integer();
@@ -526,7 +531,7 @@ static IDirect3DDevice winrt_device(Gpu const& g) {
 // Keep at most two completed CPU frames; discard stale packets rather than build latency.
 class CaptureProducer {
     Gpu const& source;GraphicsCaptureItem item;HWND hwnd;int cap;
-    std::atomic_int requestedHeight;
+    std::atomic_int requestedHeight;bool dedupe;
     std::vector<std::vector<uint8_t>> returned;
     std::mutex mutex;
     std::deque<Captured> ready;
@@ -573,12 +578,14 @@ class CaptureProducer {
                     if(now+1ms>=next){
                         auto surface=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
                         com_ptr<ID3D11Texture2D> tex;check_hresult(surface->GetInterface(__uuidof(ID3D11Texture2D),tex.put_void()));
-                        if(ring->enqueue(tex.get(),now))next=std::max(next+interval,now+interval-1ms);else ++skipped;
+                        if(ring->enqueue(tex.get(),now)){if(next<now-interval)next=now;next+=interval;}else ++skipped;
                     }else ++skipped;
                     frame.Close();
                 }
                 if(auto p=ring->poll()){
-                    if(!prior.empty()&&difference(prior,p->fingerprint)==0){++dupes;ring->recycle(std::move(p->pixels));}
+                    bool same=!prior.empty()&&difference(prior,p->fingerprint)==0;
+                    if(same)++dupes;
+                    if(same&&dedupe){ring->recycle(std::move(p->pixels));}
                     else{
                         prior=p->fingerprint;++uniqueReady;
                         std::lock_guard lock(mutex);
@@ -592,7 +599,7 @@ class CaptureProducer {
         finished=true;
     }
 public:
-    CaptureProducer(Gpu const& g,GraphicsCaptureItem const& i,HWND w,int fps,int height):source(g),item(i),hwnd(w),cap(fps),requestedHeight(height),thread([this](std::stop_token s){run(s);}){}
+    CaptureProducer(Gpu const& g,GraphicsCaptureItem const& i,HWND w,int fps,int height,bool filter):source(g),item(i),hwnd(w),cap(fps),requestedHeight(height),dedupe(filter),thread([this](std::stop_token s){run(s);}){}
     std::optional<Captured> take(){
         std::lock_guard lock(mutex);
         if(failure)std::rethrow_exception(failure);
@@ -609,6 +616,17 @@ public:
     bool done()const{return finished.load();}
 };
 #include "hud.h"
+class SensorWorker {
+    std::mutex mutex;SensorReading src{},fg{};std::jthread thread;
+public:
+    SensorWorker(DXGI_ADAPTER_DESC1 s,DXGI_ADAPTER_DESC1 f):thread([this,s,f](std::stop_token stop){
+        try{DriverSensor a(s),b(f);while(!stop.stop_requested()){
+            auto x=a.sample(),y=b.sample();{std::lock_guard lock(mutex);src=x;fg=y;}
+            for(int i=0;i<10&&!stop.stop_requested();++i)std::this_thread::sleep_for(100ms);
+        }}catch(...){}
+    }){}
+    std::pair<SensorReading,SensorReading> sample(){std::lock_guard lock(mutex);return {src,fg};}
+};
 struct TimerPeriod{
     bool active=timeBeginPeriod(1)==TIMERR_NOERROR;
     ~TimerPeriod(){if(active)timeEndPeriod(1);}
@@ -653,8 +671,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     std::cout<<(flipModel?"PRESENT flip-sequential":"PRESENT legacy-discard")<<std::endl;
     auto dxgiDev=fg.dev.as<IDXGIDevice1>();dxgiDev->SetMaximumFrameLatency(opt.legacyPresent?2:1);
     check_hresult(fact->MakeWindowAssociation(dest,DXGI_MWA_NO_ALT_ENTER));
-    DriverSensor sourceSensor(srcAdapter.desc),fgSensor(a.desc);
-    CaptureProducer producer(source,item,src,opt.base,chosenHeight);
+    SensorWorker sensors(srcAdapter.desc,a.desc);
+    CaptureProducer producer(source,item,src,opt.base,chosenHeight,opt.dedupe);
     auto start=Clock::now(),last=start-10s,lastLog=start,lastReal=start;
     auto interval=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/opt.base));
     int next=0;bool first=true;
@@ -669,7 +687,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         check_hresult(swap->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()));
         fg.ctx->CopyResource(back.get(),p->result.get());
         auto before=Clock::now();++attempts;
-        HRESULT hr=swap->Present(opt.vsync?1:0,opt.vsync?0:DXGI_PRESENT_DO_NOT_WAIT);
+        HRESULT hr=swap->Present(opt.vsync&&!opt.fastLegacy?1:0,opt.vsync&&!opt.fastLegacy?0:DXGI_PRESENT_DO_NOT_WAIT);
         presentMs+=ms(Clock::now()-before);
         if(hr==DXGI_ERROR_WAS_STILL_DRAWING||hr==DXGI_STATUS_OCCLUDED){++presentDrops;return false;}
         check_hresult(hr);++presents;return true;
@@ -715,12 +733,13 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto elapsed=first?interval:frame->at-last;last=frame->at;lastReal=now;++captured;
             if(!first)cadence=0.8*cadence+0.2*std::clamp(ms(elapsed),ms(interval),200.0);
             bool cut=!prior.empty()&&double(difference(prior,frame->fingerprint))/frame->fingerprint.size()>65.0;
-            if(!first&&!cut&&!paused){
+            bool expired=ms(Clock::now()-frame->at)>std::max(100.0,2.0*cadence);
+            if(!first&&!cut&&!paused&&!expired){
                 gpuTimer.start();p->generate(1-next,next,true);gpuTimer.stop();
                 if(present())++generated;
                 auto half=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(std::min(cadence/2,ms(interval))));
                 // Wait only remaining time after work/Present, not an additional half-frame.
-                if(!opt.vsync)std::this_thread::sleep_until(began+half);
+                if((!opt.vsync||opt.fastLegacy)&&Clock::now()<began+half)std::this_thread::sleep_until(began+half);
             }else if(!first&&cut)++cuts;
             p->generate(next,next,false);present();pair+=ms(Clock::now()-began);
             prior=std::move(frame->fingerprint);first=false;next=1-next;
@@ -729,7 +748,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         auto end=Clock::now();
         if(end-lastLog>=1s){
             double seconds=std::chrono::duration<double>(end-lastLog).count();
-            auto ss=sourceSensor.sample(),fs=fgSensor.sample();
+            auto [ss,fs]=sensors.sample();
             double sb=budget_usage(source),fb=budget_usage(fg);
             if(opt.transferHeight<0&&captured>=5){
                 double meanTransfer=transfer/captured,meanPair=pair/captured;

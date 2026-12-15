@@ -33,7 +33,12 @@ public sealed class Profile
     public bool Overlay {get;set;}
     public bool Vsync {get;set;}
     public bool ExperimentalPresent {get;set;}
-    public bool Hud {get;set;}
+    public bool Hud {get;set;} = true;
+    public int HudScale {get;set;} = 100;
+    public int HudOpacity {get;set;} = 94;
+    public int HudCorner {get;set;} = 1;
+    public bool FastLegacy {get;set;}
+    public bool Dedupe {get;set;}
     public bool Auto {get;set;}
     public override string ToString() => Name;
 }
@@ -97,7 +102,7 @@ internal sealed class Studio : Form
 
     public Studio(bool startTray)
     {
-        Text="SplitFrame Studio • Mirage v0.3.3";
+        Text="SplitFrame Studio • Mirage v0.4.0";
         Size=new Size(1180,790); MinimumSize=new Size(900,650); StartPosition=FormStartPosition.CenterScreen;
         BackColor=Bg;ForeColor=TextColor;Font=new Font("Segoe UI",10);
         Directory.CreateDirectory(root);LoadPrefs();
@@ -108,7 +113,7 @@ internal sealed class Studio : Form
             var b=Button(title,false);b.Width=190;b.Height=44;b.TextAlign=ContentAlignment.MiddleLeft;
             b.Click+=(_,_)=>ShowPage(title);nav.Add(title,b);navStack.Controls.Add(b);
         }
-        var footer=Label("●  MIRAGE 0.2 / EXPERIMENTAL",9,Muted);footer.Dock=DockStyle.Bottom;footer.Height=40;
+        var footer=Label("●  MIRAGE 0.4 / EXPERIMENTAL",9,Muted);footer.Dock=DockStyle.Bottom;footer.Height=40;
         sidebar.Controls.Add(navStack);sidebar.Controls.Add(brand);sidebar.Controls.Add(footer);
         var main=new Panel{Dock=DockStyle.Fill};
         var top=new Panel{Dock=DockStyle.Top,Height=62,BackColor=Side,Padding=new Padding(24,18,24,10)};
@@ -324,6 +329,11 @@ internal sealed class Studio : Form
                             case "vsync":p.Vsync=on;break;
                             case "experimentalPresent":p.ExperimentalPresent=on;break;
                             case "hud":p.Hud=on;break;
+                            case "hudScale":p.HudScale=Math.Clamp(n,50,150);break;
+                            case "hudOpacity":p.HudOpacity=Math.Clamp(n,35,100);break;
+                            case "hudCorner":p.HudCorner=Math.Clamp(n,0,3);break;
+                            case "fastLegacy":p.FastLegacy=on;break;
+                            case "dedupe":p.Dedupe=on;break;
                             case "profileAuto":p.Auto=on;break;
                         }break;
                 }SavePrefs();break;
@@ -573,9 +583,9 @@ internal sealed class Studio : Form
     {
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
-        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
+        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");args.AddRange(new[]{"--hud-scale",Math.Clamp(p.HudScale,50,150).ToString(),"--hud-opacity",Math.Clamp(p.HudOpacity,35,100).ToString(),"--hud-corner",Math.Clamp(p.HudCorner,0,3).ToString()});if(p.FastLegacy&&!p.ExperimentalPresent)args.Add("--fast-legacy");if(p.Dedupe)args.Add("--dedupe");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
         targetPid=w.Pid;manualProfile=new Profile{Name=p.Name,Quality=p.Quality};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";lastMetricAt=null;UpdateMetrics(null);
-        csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height,wgc_arrivals_fps,source_ready_fps");
+        csv.Add("utc,captured_consumed_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height,wgc_arrivals_fps,source_ready_fps");
         try{
             string eventName=@"Local\SplitFrame.Stop."+Guid.NewGuid().ToString("N");
             stopEvent=new EventWaitHandle(false,EventResetMode.ManualReset,eventName);

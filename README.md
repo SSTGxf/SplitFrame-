@@ -1,4 +1,4 @@
-# SplitFrame Studio / Mirage v0.3.3 (experimental)
+# SplitFrame Studio / Mirage v0.4.0 (experimental)
 
 External dual-GPU frame interpolation without game modifications or injection. v0.2 was tested on RX 5700 XT + GTX 570 with 5 unique captures/s and 10 Present calls/s; the observed 262.6 ms capture-to-upload CPU wall time and 181.6 ms pair time motivated this update. These are not actual scanout FPS or input latency.
 
@@ -45,3 +45,6 @@ BrowserProcessExited closes the WebView control. Studio now recreates it with a 
 
 ## v0.3.3 telemetry retention
 Stopping Mirage, closing a game, or an engine exit retains the last valid telemetry sample, graph history, session name and adapter routing in Studio. Values are explicitly marked as stopped/last sample with a timestamp, not live. CSV export remains available. Starting a new capture resets the sample and history; diagnostics and WebView recovery do not discard them. Retention is in the running Studio process, not across application restarts. No engine or overlay changes in this patch.
+
+## v0.4 gameplay overhaul — first implementation
+Native Advanced HUD follows the approved graphite/purple 380×560 concept: capture, interpolation, Present rate and measured history; GPU names, optional sensors, process VRAM budget, PCIe PnP snapshots, pipeline timings and transfer size. Ctrl+F11 toggles it independently of Studio. Configure scale, opacity and corner per profile. Direct GPU source sampling when the capture texture permits it, contiguous readback memcpy, corrected capture-cap scheduling, optional approximate fingerprint filtering (off by default), stale-frame interpolation bypass, sensor polling on a separate thread, and experimental nonblocking legacy presentation. Existing legacy VSync behavior remains the default for compatibility. The capture FPS metric now counts frames consumed, including possible duplicates when filtering is off; it is not equivalent to game FPS. The overlay does not measure actual scanout, board VRAM usage or input latency. Same-monitor FG is experimental and physical results remain unverified. No claims of speedup or overlay overhead until measured.
