@@ -57,4 +57,22 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
     }
     imageOut[id.xy]=float4(result.rgb,1.0);
 }
+
+// Source GPU downsampling, before PCIe readback. Store BGRA bytes in an RGBA UAV.
+Texture2D<float4> scaleInput : register(t3);
+RWTexture2D<float4> scaleOutput : register(u2);
+[numthreads(16,8,1)]
+void Downsample(uint3 id:SV_DispatchThreadID){
+    if(id.x>=width||id.y>=height)return;
+    uint iw,ih;scaleInput.GetDimensions(iw,ih);
+    float2 p=(float2(id.xy)+0.5)*float2(iw,ih)/float2(width,height)-0.5;
+    int2 q=int2(floor(p));float2 t=frac(p);
+    int2 hi=int2(iw,ih)-1;
+    float4 a=scaleInput.Load(int3(clamp(q,int2(0,0),hi),0));
+    float4 b=scaleInput.Load(int3(clamp(q+int2(1,0),int2(0,0),hi),0));
+    float4 c=scaleInput.Load(int3(clamp(q+int2(0,1),int2(0,0),hi),0));
+    float4 d=scaleInput.Load(int3(clamp(q+int2(1,1),int2(0,0),hi),0));
+    float4 v=lerp(lerp(a,b,t.x),lerp(c,d,t.x),t.y);
+    scaleOutput[id.xy]=float4(v.bgr,1);
+}
 )HLSL";

@@ -282,29 +282,59 @@ struct Pipeline {
 
 struct Captured {
     UINT w=0,h=0;
+    double readbackMs=0,copyMs=0;
     Clock::time_point at{};
     std::vector<uint8_t> pixels;
     std::vector<uint8_t> fingerprint;
 };
+static std::pair<UINT,UINT> transfer_size(UINT w,UINT h,int limit){
+    if(limit==0||h<=static_cast<UINT>(limit))return {w,h};
+    UINT nh=static_cast<UINT>(limit),nw=std::max(1u,static_cast<UINT>(UINT64(w)*nh/h));return {nw,nh};
+}
 // The source context is owned by the capture thread during live use.
 class ReadbackRing {
-    Gpu const& g;UINT w,h;
+    Gpu const& g;UINT w,h,iw,ih;
+    bool scaled=false;
+    com_ptr<ID3D11Texture2D> scaleIn,scaleOut;
+    com_ptr<ID3D11ShaderResourceView> scaleView;
+    com_ptr<ID3D11UnorderedAccessView> scaleWrite;
+    com_ptr<ID3D11ComputeShader> scaleShader;
+    com_ptr<ID3D11Buffer> scaleConstants;
+    std::vector<std::vector<uint8_t>> recycled;
     struct Entry {com_ptr<ID3D11Texture2D> texture;Clock::time_point at;};
     std::array<Entry,3> slots;
     std::deque<size_t> queue;
 public:
-    ReadbackRing(Gpu const& gpu,UINT width,UINT height):g(gpu),w(width),h(height){
-        require(w>0&&h>0&&w<=4096&&h<=4096,"Unsupported capture size.");
-        budget_guard(g,UINT64(w)*h*4*6);
-        for(auto& s:slots)s.texture=texture(g,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,0,true);
+    ReadbackRing(Gpu const& gpu,UINT width,UINT height,int limit=0):g(gpu),iw(width),ih(height){
+        auto size=transfer_size(iw,ih,limit);w=size.first;h=size.second;scaled=w!=iw||h!=ih;
+        require(w>0&&h>0&&iw<=8192&&ih<=8192&&w<=4096&&h<=4096,"Unsupported capture size.");
+        budget_guard(g,UINT64(w)*h*4*4+UINT64(iw)*ih*4*(scaled?4:3));
+        for(auto& s:slots)s.texture=texture(g,w,h,scaled?DXGI_FORMAT_R8G8B8A8_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM,0,true);
+        if(scaled){
+            scaleIn=texture(g,iw,ih,DXGI_FORMAT_B8G8R8A8_UNORM,D3D11_BIND_SHADER_RESOURCE);
+            scaleOut=texture(g,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_UNORDERED_ACCESS);
+            scaleView=srv(g,scaleIn.get());scaleWrite=uav(g,scaleOut.get());scaleShader=shader(g,"Downsample");
+            D3D11_BUFFER_DESC bd{};bd.ByteWidth=32;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+            check_hresult(g.dev->CreateBuffer(&bd,nullptr,scaleConstants.put()));
+            UINT data[8]{w,h,0,0,0,0,0,0};g.ctx->UpdateSubresource(scaleConstants.get(),0,nullptr,data,0,0);
+        }
     }
+    void recycle(std::vector<uint8_t>&& pixels){if(recycled.size()<4)recycled.push_back(std::move(pixels));}
     bool enqueue(ID3D11Texture2D* input,Clock::time_point at){
         if(queue.size()==slots.size())return false;
         D3D11_TEXTURE2D_DESC d{};input->GetDesc(&d);
-        require(d.Width>=w&&d.Height>=h&&d.Format==DXGI_FORMAT_B8G8R8A8_UNORM&&d.SampleDesc.Count==1,"Unexpected source texture.");
+        require(d.Width>=iw&&d.Height>=ih&&d.Format==DXGI_FORMAT_B8G8R8A8_UNORM&&d.SampleDesc.Count==1,"Unexpected source texture.");
         size_t i=0;while(std::find(queue.begin(),queue.end(),i)!=queue.end())++i;
-        D3D11_BOX box{0,0,0,w,h,1};
-        g.ctx->CopySubresourceRegion(slots[i].texture.get(),0,0,0,0,input,0,&box);
+        D3D11_BOX box{0,0,0,iw,ih,1};
+        if(scaled){
+            g.ctx->CopySubresourceRegion(scaleIn.get(),0,0,0,0,input,0,&box);
+            ID3D11ShaderResourceView* view=scaleView.get();ID3D11UnorderedAccessView* out=scaleWrite.get();
+            ID3D11Buffer* cb=scaleConstants.get();g.ctx->CSSetConstantBuffers(0,1,&cb);
+            g.ctx->CSSetShaderResources(3,1,&view);g.ctx->CSSetUnorderedAccessViews(2,1,&out,nullptr);
+            g.ctx->CSSetShader(scaleShader.get(),nullptr,0);g.ctx->Dispatch((w+15)/16,(h+7)/8,1);
+            view=nullptr;out=nullptr;g.ctx->CSSetShaderResources(3,1,&view);g.ctx->CSSetUnorderedAccessViews(2,1,&out,nullptr);
+            g.ctx->CSSetShader(nullptr,nullptr,0);g.ctx->CopyResource(slots[i].texture.get(),scaleOut.get());
+        }else g.ctx->CopySubresourceRegion(slots[i].texture.get(),0,0,0,0,input,0,&box);
         g.ctx->Flush();slots[i].at=at;queue.push_back(i);return true;
     }
     std::optional<Captured> poll(){
@@ -315,7 +345,8 @@ public:
         if(hr==DXGI_ERROR_WAS_STILL_DRAWING)return {};
         check_hresult(hr);
         struct Unmap {ID3D11DeviceContext* c;ID3D11Texture2D* t;~Unmap(){c->Unmap(t,0);}} unmap{g.ctx.get(),s.texture.get()};
-        Captured f;f.w=w;f.h=h;f.at=s.at;
+        Captured f;f.w=w;f.h=h;f.at=s.at;f.readbackMs=ms(Clock::now()-s.at);auto copyStart=Clock::now();
+        if(!recycled.empty()){f.pixels=std::move(recycled.back());recycled.pop_back();}
         size_t pitch=size_t(w)*4;
         f.pixels.resize(pitch*h);
         for(UINT y=0;y<h;++y)std::memcpy(f.pixels.data()+y*pitch,static_cast<uint8_t*>(m.pData)+size_t(y)*m.RowPitch,pitch);
@@ -324,7 +355,7 @@ public:
             auto p=f.pixels.data()+size_t(y*h/18)*pitch+size_t(x*w/32)*4;
             f.fingerprint.insert(f.fingerprint.end(),p,p+3);
         }
-        queue.pop_front();check_hresult(g.dev->GetDeviceRemovedReason());return f;
+        f.copyMs=ms(Clock::now()-copyStart);queue.pop_front();check_hresult(g.dev->GetDeviceRemovedReason());return f;
     }
 };
 static unsigned difference(std::vector<uint8_t> const& a,std::vector<uint8_t> const& b){
@@ -378,8 +409,9 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
 
 struct Options {
     bool list=false,test=false,warp=false,automatic=false,fullscreen=false,sameMonitor=false;
-    int source=-1,fg=-1,base=30,duration=0,quality=0;
-    uintptr_t hwnd=0; bool benchmark=false; int benchWidth=1280,benchHeight=720;
+    int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720;
+    bool overlay=false,vsync=false;
+    uintptr_t hwnd=0; bool benchmark=false,scaleTest=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent;
 };
 static Options parse(int argc,wchar_t** argv) {
@@ -393,9 +425,13 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--fg")o.fg=integer(); else if(a==L"--window")o.title=value();
         else if(a==L"--hwnd")o.hwnd=static_cast<uintptr_t>(std::stoull(value()));
         else if(a==L"--quality")o.quality=integer();
+        else if(a==L"--transfer-height")o.transferHeight=integer();
+        else if(a==L"--overlay")o.overlay=true;
+        else if(a==L"--vsync")o.vsync=true;
         else if(a==L"--output")o.output=value();
         else if(a==L"--stop-event")o.stopEvent=value();
         else if(a==L"--benchmark")o.benchmark=true;
+        else if(a==L"--scale-test")o.scaleTest=true;
         else if(a==L"--width")o.benchWidth=integer();
         else if(a==L"--height")o.benchHeight=integer();
         else if(a==L"--auto")o.automatic=true; else if(a==L"--fullscreen")o.fullscreen=true;
@@ -405,7 +441,8 @@ static Options parse(int argc,wchar_t** argv) {
     }
     require(o.base>=10&&o.base<=60&&o.duration>=0&&o.source>=-1&&o.fg>=-1,"Invalid option range.");
     require(o.quality>=0&&o.quality<=2&&o.benchWidth>=64&&o.benchWidth<=4096&&o.benchHeight>=64&&o.benchHeight<=4096,"Invalid quality or benchmark dimensions.");
-    require(!o.warp||o.test||o.benchmark,"WARP is diagnostic only.");
+    require(o.transferHeight==0||o.transferHeight==540||o.transferHeight==720||o.transferHeight==1080,"Invalid transfer height.");
+    require(!o.warp||o.test||o.benchmark||o.scaleTest,"WARP is diagnostic only.");
     require(o.title.empty()||!o.automatic,"Choose --window or --auto, not both.");
     return o;
 }
@@ -434,6 +471,7 @@ static LRESULT CALLBACK preview_proc(HWND w,UINT m,WPARAM a,LPARAM b) {
     if(m==WM_CLOSE){DestroyWindow(w);return 0;}
     if(m==WM_DESTROY){PostQuitMessage(0);return 0;}
     if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
+    if(m==WM_NCHITTEST&&(GetWindowLongPtrW(w,GWL_EXSTYLE)&WS_EX_TRANSPARENT))return HTTRANSPARENT;
     return DefWindowProcW(w,m,a,b);
 }
 static bool pump() {
@@ -452,8 +490,9 @@ static HWND preview(Options const& opt,Adapter const& a,HWND source,UINT w,UINT 
             rect=o.DesktopCoordinates;onFg=true;break;
         }
     }
-    if(!opt.output.empty())require(onFg,"Selected FG output is unavailable or is the source monitor.");
-    if(opt.fullscreen)require(onFg,"Fullscreen needs an attached FG output distinct from the source monitor, or explicit --allow-same-monitor.");
+    if(opt.overlay){GetWindowRect(source,&rect);onFg=true;}
+    if(!opt.overlay&&!opt.output.empty())require(onFg,"Selected FG output is unavailable or is the source monitor.");
+    if(opt.fullscreen||opt.overlay)require(onFg,"Fullscreen needs an attached FG output distinct from the source monitor, or explicit --allow-same-monitor.");
     else {
         if(!onFg)std::cout<<"No separate FG monitor; preview may involve compositor transfers and occlude source.\n";
         rect.right=rect.left+static_cast<LONG>(std::min(w,960u));
@@ -462,10 +501,13 @@ static HWND preview(Options const& opt,Adapter const& a,HWND source,UINT w,UINT 
     WNDCLASSW cls{};cls.lpfnWndProc=preview_proc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"SplitFrameMirage";
     cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     require(RegisterClassW(&cls)!=0,"RegisterClass failed.");
-    DWORD style=opt.fullscreen?WS_POPUP:(WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX);
-    HWND hwnd=CreateWindowExW(WS_EX_NOACTIVATE,cls.lpszClassName,L"SplitFrame Mirage - F12 to stop",style,
+    DWORD style=(opt.fullscreen||opt.overlay)?WS_POPUP:(WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX);
+    DWORD ex=WS_EX_NOACTIVATE|(opt.overlay?(WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW):0);
+    HWND hwnd=CreateWindowExW(ex,cls.lpszClassName,L"SplitFrame Mirage - F12 to stop",style,
       rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,cls.hInstance,nullptr);
-    require(hwnd!=nullptr,"Preview window creation failed.");ShowWindow(hwnd,SW_SHOWNOACTIVATE);return hwnd;
+    require(hwnd!=nullptr,"Preview window creation failed.");
+    if(opt.overlay)SetWindowDisplayAffinity(hwnd,0x11); // best-effort capture exclusion, Windows 10 2004+
+    ShowWindow(hwnd,SW_SHOWNOACTIVATE);return hwnd;
 }
 static IDirect3DDevice winrt_device(Gpu const& g) {
     auto dxgi=g.dev.as<IDXGIDevice>();com_ptr<::IInspectable> inspect;
@@ -475,7 +517,8 @@ static IDirect3DDevice winrt_device(Gpu const& g) {
 // Capture and source readback run independently of interpolation and Present.
 // Keep at most two completed CPU frames; discard stale packets rather than build latency.
 class CaptureProducer {
-    Gpu const& source;GraphicsCaptureItem item;HWND hwnd;int cap;
+    Gpu const& source;GraphicsCaptureItem item;HWND hwnd;int cap,limit;
+    std::vector<std::vector<uint8_t>> returned;
     std::mutex mutex;
     std::deque<Captured> ready;
     std::exception_ptr failure;
@@ -487,7 +530,7 @@ class CaptureProducer {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             auto size=item.Size();
             require(size.Width>0&&size.Height>0,"Empty source window.");
-            auto ring=std::make_unique<ReadbackRing>(source,UINT(size.Width),UINT(size.Height));
+            auto ring=std::make_unique<ReadbackRing>(source,UINT(size.Width),UINT(size.Height),limit);
             auto pool=Direct3D11CaptureFramePool::CreateFreeThreaded(winrt_device(source),DirectXPixelFormat::B8G8R8A8UIntNormalized,3,size);
             auto session=pool.CreateCaptureSession(item);
             try{session.IsCursorCaptureEnabled(false);}catch(winrt::hresult_error const&){}
@@ -496,6 +539,7 @@ class CaptureProducer {
             auto interval=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/cap));
             std::vector<uint8_t> prior;
             while(!stop.stop_requested()&&IsWindow(hwnd)){
+                {std::lock_guard lock(mutex);for(auto& b:returned)ring->recycle(std::move(b));returned.clear();}
                 auto now=Clock::now();auto frame=pool.TryGetNextFrame();
                 if(frame){
                     for(int i=0;i<3;++i){auto n=pool.TryGetNextFrame();if(!n)break;frame.Close();frame=std::move(n);++skipped;}
@@ -504,7 +548,7 @@ class CaptureProducer {
                         frame.Close();
                         if(content.Width<=0||content.Height<=0){std::this_thread::sleep_for(10ms);continue;}
                         size=content;ring.reset();
-                        ring=std::make_unique<ReadbackRing>(source,UINT(size.Width),UINT(size.Height));
+                        ring=std::make_unique<ReadbackRing>(source,UINT(size.Width),UINT(size.Height),limit);
                         pool.Recreate(winrt_device(source),DirectXPixelFormat::B8G8R8A8UIntNormalized,3,size);
                         {std::lock_guard lock(mutex);skipped+=static_cast<unsigned>(ready.size());ready.clear();}
                         prior.clear();next=now;continue;
@@ -517,11 +561,11 @@ class CaptureProducer {
                     frame.Close();
                 }
                 if(auto p=ring->poll()){
-                    if(!prior.empty()&&difference(prior,p->fingerprint)==0)++dupes;
+                    if(!prior.empty()&&difference(prior,p->fingerprint)==0){++dupes;ring->recycle(std::move(p->pixels));}
                     else{
                         prior=p->fingerprint;
                         std::lock_guard lock(mutex);
-                        if(ready.size()>=2){ready.pop_front();++skipped;}
+                        if(ready.size()>=2){ring->recycle(std::move(ready.front().pixels));ready.pop_front();++skipped;}
                         ready.push_back(std::move(*p));
                     }
                 }else std::this_thread::sleep_for(1ms);
@@ -531,14 +575,15 @@ class CaptureProducer {
         finished=true;
     }
 public:
-    CaptureProducer(Gpu const& g,GraphicsCaptureItem const& i,HWND w,int fps):source(g),item(i),hwnd(w),cap(fps),thread([this](std::stop_token s){run(s);}){}
+    CaptureProducer(Gpu const& g,GraphicsCaptureItem const& i,HWND w,int fps,int height):source(g),item(i),hwnd(w),cap(fps),limit(height),thread([this](std::stop_token s){run(s);}){}
     std::optional<Captured> take(){
         std::lock_guard lock(mutex);
         if(failure)std::rethrow_exception(failure);
         if(ready.empty())return {};
         auto p=std::move(ready.back());
-        skipped+=static_cast<unsigned>(ready.size()-1);ready.clear();return p;
+        skipped+=static_cast<unsigned>(ready.size()-1);ready.pop_back();for(auto& old:ready)if(returned.size()<4)returned.push_back(std::move(old.pixels));ready.clear();return p;
     }
+    void recycle(std::vector<uint8_t>&& pixels){std::lock_guard lock(mutex);if(returned.size()<4)returned.push_back(std::move(pixels));}
     unsigned get_skipped(){return skipped.exchange(0);}
     unsigned get_duplicates(){return dupes.exchange(0);}
     bool done()const{return finished.load();}
@@ -559,38 +604,55 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     GraphicsCaptureItem item{nullptr};
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
-    UINT w=static_cast<UINT>(size.Width),h=static_cast<UINT>(size.Height);
+    auto dimensions=transfer_size(UINT(size.Width),UINT(size.Height),opt.transferHeight);
+    UINT w=dimensions.first,h=dimensions.second;
     auto p=std::make_unique<Pipeline>(source,fg,w,h,false);
     p->quality=static_cast<UINT>(opt.quality);p->block=opt.quality==0?32u:16u;
-    HWND dest=preview(opt,a,src,w,h);
+    HWND dest=preview(opt,a,src,UINT(size.Width),UINT(size.Height));
     auto dxgi=fg.dev.as<IDXGIDevice>();com_ptr<IDXGIAdapter> adapter;
     check_hresult(dxgi->GetAdapter(adapter.put()));com_ptr<IDXGIFactory> fact;
     check_hresult(adapter->GetParent(__uuidof(IDXGIFactory),fact.put_void()));
     DXGI_SWAP_CHAIN_DESC d{};d.BufferDesc.Width=w;d.BufferDesc.Height=h;d.BufferDesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
     d.SampleDesc.Count=1;d.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;d.BufferCount=2;
     d.OutputWindow=dest;d.Windowed=TRUE;d.SwapEffect=DXGI_SWAP_EFFECT_DISCARD;
-    com_ptr<IDXGISwapChain> swap;check_hresult(fact->CreateSwapChain(fg.dev.get(),&d,swap.put()));
+    com_ptr<IDXGISwapChain> swap;
+    com_ptr<IDXGIFactory2> factory2;
+    if(SUCCEEDED(fact->QueryInterface(__uuidof(IDXGIFactory2),factory2.put_void()))){
+        DXGI_SWAP_CHAIN_DESC1 f{};f.Width=w;f.Height=h;f.Format=d.BufferDesc.Format;f.SampleDesc.Count=1;f.BufferUsage=d.BufferUsage;f.BufferCount=2;f.Scaling=DXGI_SCALING_STRETCH;f.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;f.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+        com_ptr<IDXGISwapChain1> flip;if(SUCCEEDED(factory2->CreateSwapChainForHwnd(fg.dev.get(),dest,&f,nullptr,nullptr,flip.put())))swap=flip.as<IDXGISwapChain>();
+    }
+    bool flipModel=bool(swap);
+    if(!swap)check_hresult(fact->CreateSwapChain(fg.dev.get(),&d,swap.put()));
+    std::cout<<(flipModel?"PRESENT flip-sequential":"PRESENT legacy-discard")<<std::endl;
+    auto dxgiDev=fg.dev.as<IDXGIDevice1>();dxgiDev->SetMaximumFrameLatency(1);
     check_hresult(fact->MakeWindowAssociation(dest,DXGI_MWA_NO_ALT_ENTER));
     DriverSensor sourceSensor(srcAdapter.desc),fgSensor(a.desc);
-    CaptureProducer producer(source,item,src,opt.base);
+    CaptureProducer producer(source,item,src,opt.base,opt.transferHeight);
     auto start=Clock::now(),last=start-10s,lastLog=start,lastReal=start;
     auto interval=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/opt.base));
     int next=0;bool first=true;
     unsigned captured=0,presents=0,dropped=0,generated=0,duplicates=0,cuts=0,gpuCount=0,overBudget=0;
-    double transfer=0,pair=0,bytes=0,gpuMs=0,cadence=ms(interval);
+    double transfer=0,pair=0,bytes=0,gpuMs=0,cadence=ms(interval),readbackMs=0,copyMs=0,uploadMs=0,presentMs=0,queueMs=0;
+    unsigned presentDrops=0,attempts=0;
     GpuTimer gpuTimer(fg);std::vector<uint8_t> prior;
     auto present=[&](){
         com_ptr<ID3D11Texture2D> back;
         check_hresult(swap->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()));
         fg.ctx->CopyResource(back.get(),p->result.get());
-        HRESULT hr=swap->Present(1,0);
-        if(hr==DXGI_STATUS_OCCLUDED)throw std::runtime_error("Preview occluded; stop and restart.");
-        check_hresult(hr);++presents;
+        auto before=Clock::now();++attempts;
+        HRESULT hr=swap->Present(opt.vsync?1:0,opt.vsync?0:DXGI_PRESENT_DO_NOT_WAIT);
+        presentMs+=ms(Clock::now()-before);
+        if(hr==DXGI_ERROR_WAS_STILL_DRAWING||hr==DXGI_STATUS_OCCLUDED){++presentDrops;return false;}
+        check_hresult(hr);++presents;return true;
     };
     std::cout<<"Capture "<<w<<"x"<<h<<" cap "<<opt.base<<" FPS; dedicated source worker. F12 stops."<<std::endl;
     while(pump()&&IsWindow(src)&&!stop.stopped()){
         auto now=Clock::now();
         if(opt.duration&&now-start>=std::chrono::seconds(opt.duration))break;
+        if(opt.overlay){
+            if(GetForegroundWindow()!=src||IsIconic(src)){ShowWindow(dest,SW_HIDE);std::this_thread::sleep_for(15ms);lastReal=now;continue;}
+            RECT r{};GetWindowRect(src,&r);SetWindowPos(dest,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        }
         auto frame=producer.take();
         dropped+=producer.get_skipped();auto newDupes=producer.get_duplicates();duplicates+=newDupes;
         if(newDupes)lastReal=now;
@@ -605,16 +667,18 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 first=true;next=0;prior.clear();cadence=ms(interval);
                 std::cout<<"RESIZE "<<w<<"x"<<h<<std::endl;
             }
-            auto began=Clock::now();p->upload_cpu(frame->pixels.data(),next);transfer+=ms(Clock::now()-frame->at);
+            auto began=Clock::now();readbackMs+=frame->readbackMs;copyMs+=frame->copyMs;queueMs+=std::max(0.0,ms(began-frame->at)-frame->readbackMs-frame->copyMs);
+            p->upload_cpu(frame->pixels.data(),next);uploadMs+=ms(Clock::now()-began);transfer+=ms(Clock::now()-frame->at);producer.recycle(std::move(frame->pixels));
             bytes+=double(w)*h*4;
             auto elapsed=first?interval:frame->at-last;last=frame->at;lastReal=now;++captured;
             if(!first)cadence=0.8*cadence+0.2*std::clamp(ms(elapsed),ms(interval),200.0);
             bool cut=!prior.empty()&&double(difference(prior,frame->fingerprint))/frame->fingerprint.size()>65.0;
             if(!first&&!cut){
                 gpuTimer.start();p->generate(1-next,next,true);gpuTimer.stop();
-                auto mid=Clock::now();present();++generated;
-                auto half=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(cadence/2));
-                std::this_thread::sleep_until(mid+half);
+                if(present())++generated;
+                auto half=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(std::min(cadence/2,ms(interval))));
+                // Wait only remaining time after work/Present, not an additional half-frame.
+                if(!opt.vsync)std::this_thread::sleep_until(began+half);
             }else if(!first)++cuts;
             p->generate(next,next,false);present();pair+=ms(Clock::now()-began);
             prior=std::move(frame->fingerprint);first=false;next=1-next;
@@ -630,11 +694,24 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             std::cout<<std::fixed<<std::setprecision(2)<<"METRIC "<<captured/seconds<<","<<generated/seconds<<","<<presents/seconds
               <<","<<dropped<<","<<duplicates<<","<<cuts<<","<<transfer/std::max(1u,captured)
               <<","<<pair/std::max(1u,captured)<<","<<bytes/seconds/1000000.0<<","<<(gpuCount?gpuMs/gpuCount:-1.0)
-              <<","<<ss.util<<","<<ss.temp<<","<<fs.util<<","<<fs.temp<<","<<(sb>=0?sb*100:-1)<<","<<(fb>=0?fb*100:-1)<<std::endl;
-            captured=presents=dropped=generated=duplicates=cuts=gpuCount=0;transfer=pair=bytes=gpuMs=0;lastLog=end;
+              <<","<<ss.util<<","<<ss.temp<<","<<fs.util<<","<<fs.temp<<","<<(sb>=0?sb*100:-1)<<","<<(fb>=0?fb*100:-1)<<","<<readbackMs/std::max(1u,captured)<<","<<copyMs/std::max(1u,captured)<<","<<uploadMs/std::max(1u,captured)<<","<<presentMs/std::max(1u,attempts)<<","<<queueMs/std::max(1u,captured)<<","<<presentDrops<<","<<w<<","<<h<<std::endl;
+            captured=presents=dropped=generated=duplicates=cuts=gpuCount=0;transfer=pair=bytes=gpuMs=readbackMs=copyMs=uploadMs=presentMs=queueMs=0;presentDrops=attempts=0;lastLog=end;
         }
     }
     if(IsWindow(dest))DestroyWindow(dest);return 0;
+}
+static int scale_test(Gpu const& g){
+    constexpr UINT w=1280,h=720;
+    auto src=texture(g,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,0);
+    std::vector<uint8_t> pixels(size_t(w)*h*4);
+    for(size_t i=0;i<pixels.size();i+=4){pixels[i]=17;pixels[i+1]=101;pixels[i+2]=231;pixels[i+3]=255;}
+    g.ctx->UpdateSubresource(src.get(),0,nullptr,pixels.data(),w*4,0);
+    ReadbackRing ring(g,w,h,540);require(ring.enqueue(src.get(),Clock::now()),"Scale enqueue failed.");
+    auto until=Clock::now()+10s;std::optional<Captured> p;
+    while(!(p=ring.poll())&&Clock::now()<until)std::this_thread::sleep_for(1ms);
+    require(p&&p->w==960&&p->h==540,"Scaled frame dimensions incorrect.");
+    for(size_t i=0;i<p->pixels.size();i+=4)require(p->pixels[i]==17&&p->pixels[i+1]==101&&p->pixels[i+2]==231&&p->pixels[i+3]==255,"Scaled BGRA color incorrect.");
+    std::cout<<"GPU downscale 1280x720 -> 960x540 BGRA passed\n";return 0;
 }
 static int benchmark(Gpu const& s,Gpu const& f,Options const& o){
     UINT w=static_cast<UINT>(o.benchWidth),h=static_cast<UINT>(o.benchHeight);
@@ -660,10 +737,10 @@ int wmain(int argc,wchar_t** argv) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         auto opt=parse(argc,argv);auto all=adapters();
-        if(opt.list||(!opt.test&&!opt.benchmark&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
+        if(opt.list||(!opt.test&&!opt.benchmark&&!opt.scaleTest&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
         if(opt.warp) {
             std::cout<<"WARP synthetic test: no physical hardware validation.\n";
-            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
+            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.scaleTest)return scale_test(s);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
         }
         if(opt.source<0)opt.source=unique_vendor(all,0x1002);
         if(opt.fg<0)opt.fg=unique_vendor(all,0x10de);
@@ -673,6 +750,7 @@ int wmain(int argc,wchar_t** argv) {
         require(!(a.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&!(b.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE),"Software adapter not allowed.");
         std::wcout<<L"Source: "<<a.desc.Description<<L"\nFG: "<<b.desc.Description<<L"\n";
         auto s=make_gpu(a.ptr.get(),false),f=make_gpu(b.ptr.get(),false);
+        if(opt.scaleTest)return scale_test(s);
         return opt.test?self_test(s,f,static_cast<UINT>(opt.quality)):opt.benchmark?benchmark(s,f,opt):live(opt,b,a,s,f);
     }catch(winrt::hresult_error const& e){
         std::wcerr<<L"Mirage HRESULT 0x"<<std::hex<<static_cast<unsigned>(e.code())<<L": "<<e.message().c_str()<<L"\n";

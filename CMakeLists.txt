@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(SplitFrame VERSION 0.2.0 LANGUAGES CXX)
+project(SplitFrame VERSION 0.3.0 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Mirage v0.2 requires Windows and MSVC with a recent Windows SDK.")
 endif()
@@ -18,3 +18,6 @@ set_tests_properties(mirage_warp_benchmark PROPERTIES TIMEOUT 90)
 add_test(NAME mirage_warp_balanced COMMAND Mirage --self-test --warp --quality 1)
 add_test(NAME mirage_warp_quality COMMAND Mirage --self-test --warp --quality 2)
 set_tests_properties(mirage_warp_balanced mirage_warp_quality PROPERTIES TIMEOUT 90)
+
+add_test(NAME mirage_warp_downscale COMMAND Mirage --scale-test --warp)
+set_tests_properties(mirage_warp_downscale PROPERTIES TIMEOUT 90)
