@@ -21,6 +21,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <array>
+#include <atomic>
+#include <deque>
+#include <memory>
+#include <cmath>
+#include <dxgi1_4.h>
 #include "shaders.h"
 
 using winrt::com_ptr;
@@ -63,6 +69,12 @@ static void list(std::vector<Adapter> const& all) {
         std::wcout<<i<<L": "<<d.Description<<L" vendor=0x"<<std::hex<<d.VendorId
           <<L" device=0x"<<d.DeviceId<<std::dec<<L" dedicated MiB="<<d.DedicatedVideoMemory/(1024*1024)
           <<((d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)?L" [software]":L"")<<L"\n";
+        com_ptr<IDXGIAdapter3> modern;
+        if(SUCCEEDED(a.ptr->QueryInterface(__uuidof(IDXGIAdapter3),modern.put_void()))){
+            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+            if(SUCCEEDED(modern->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))
+                std::wcout<<L"    budget MiB="<<info.Budget/(1024*1024)<<L" used by enumerator MiB="<<info.CurrentUsage/(1024*1024)<<L"\n";
+        }
         for(auto const& o:outputs(a))std::wcout<<L"    output "<<o.DeviceName<<L" ("
           <<o.DesktopCoordinates.left<<L","<<o.DesktopCoordinates.top<<L")\n";
     }
@@ -127,6 +139,49 @@ struct Pipeline {
         D3D11_BUFFER_DESC d{}; d.ByteWidth=16; d.Usage=D3D11_USAGE_DEFAULT; d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         check_hresult(f.dev->CreateBuffer(&d,nullptr,constants.put()));
     }
+    UINT quality=0;
+    struct Pending { com_ptr<ID3D11Texture2D> tex; Clock::time_point at; };
+    std::array<Pending,3> ring{};
+    std::deque<size_t> pending;
+    std::vector<uint8_t> prior;
+    bool cut=false;
+    bool enqueue(ID3D11Texture2D* src,Clock::time_point at) {
+        if(pending.size()==ring.size())return false;
+        D3D11_TEXTURE2D_DESC d{};src->GetDesc(&d);
+        require(d.Width>=w&&d.Height>=h&&d.Format==DXGI_FORMAT_B8G8R8A8_UNORM,"Unsupported capture texture.");
+        size_t i=0;while(std::find(pending.begin(),pending.end(),i)!=pending.end())++i;
+        auto& r=ring[i];
+        if(!r.tex)r.tex=texture(source,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,0,true);
+        D3D11_BOX box{0,0,0,w,h,1};
+        source.ctx->CopySubresourceRegion(r.tex.get(),0,0,0,0,src,0,&box);
+        source.ctx->Flush();r.at=at;pending.push_back(i);return true;
+    }
+    // 0: pending, 1: unique frame uploaded, 2: probable duplicate.
+    int poll(int slot,Clock::time_point& at,double& transfer) {
+        if(pending.empty())return 0;
+        auto& r=ring[pending.front()];
+        D3D11_MAPPED_SUBRESOURCE m{};
+        auto hr=source.ctx->Map(r.tex.get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m);
+        if(hr==DXGI_ERROR_WAS_STILL_DRAWING)return 0;
+        check_hresult(hr);
+        std::vector<uint8_t> sample;sample.reserve(32*18*3);
+        for(UINT y=0;y<18;++y)for(UINT x=0;x<32;++x){
+            auto px=static_cast<const uint8_t*>(m.pData)+size_t(y*h/18)*m.RowPitch+(x*w/32)*4;
+            sample.insert(sample.end(),px,px+3);
+        }
+        unsigned diff=0;
+        if(prior.size()==sample.size())for(size_t j=0;j<sample.size();++j)diff+=unsigned(std::abs(int(sample[j])-int(prior[j])));
+        bool duplicate=!prior.empty()&&diff==0;
+        cut=!prior.empty()&&double(diff)/sample.size()>65.0;
+        if(!duplicate){
+            fg.ctx->UpdateSubresource(frames[slot].get(),0,nullptr,m.pData,m.RowPitch,0);
+            prior=std::move(sample);
+        }
+        source.ctx->Unmap(r.tex.get(),0);
+        at=r.at;transfer=ms(Clock::now()-r.at);pending.pop_front();
+        check_hresult(source.dev->GetDeviceRemovedReason());check_hresult(fg.dev->GetDeviceRemovedReason());
+        return duplicate?2:1;
+    }
     double upload(ID3D11Texture2D* src,int slot) {
         D3D11_TEXTURE2D_DESC d{}; src->GetDesc(&d);
         require(d.Width>=w&&d.Height>=h&&d.Format==DXGI_FORMAT_B8G8R8A8_UNORM&&d.SampleDesc.Count==1,
@@ -149,7 +204,7 @@ struct Pipeline {
         fg.ctx->CSSetShader(nullptr,nullptr,0);
     }
     void generate(int prev,int next,bool midpoint) {
-        UINT config[4]{w,h,midpoint?1u:0u,0};
+        UINT config[4]{w,h,midpoint?1u:0u,quality};
         fg.ctx->UpdateSubresource(constants.get(),0,nullptr,config,0,0);
         ID3D11Buffer* c=constants.get(); fg.ctx->CSSetConstantBuffers(0,1,&c);
         ID3D11ShaderResourceView* in[3]{input[prev].get(),input[next].get(),nullptr};
@@ -206,7 +261,8 @@ static int self_test(Gpu const& s,Gpu const& f) {
 
 struct Options {
     bool list=false,test=false,warp=false,automatic=false,fullscreen=false,sameMonitor=false;
-    int source=-1,fg=-1,base=30,duration=0;
+    int source=-1,fg=-1,base=30,duration=0,quality=0;
+    uintptr_t hwnd=0; bool benchmark=false; int benchWidth=1280,benchHeight=720;
     std::wstring title;
 };
 static Options parse(int argc,wchar_t** argv) {
@@ -218,13 +274,19 @@ static Options parse(int argc,wchar_t** argv) {
         if(a==L"--list")o.list=true; else if(a==L"--self-test")o.test=true;
         else if(a==L"--warp")o.warp=true; else if(a==L"--source")o.source=integer();
         else if(a==L"--fg")o.fg=integer(); else if(a==L"--window")o.title=value();
+        else if(a==L"--hwnd")o.hwnd=static_cast<uintptr_t>(std::stoull(value()));
+        else if(a==L"--quality")o.quality=integer();
+        else if(a==L"--benchmark")o.benchmark=true;
+        else if(a==L"--width")o.benchWidth=integer();
+        else if(a==L"--height")o.benchHeight=integer();
         else if(a==L"--auto")o.automatic=true; else if(a==L"--fullscreen")o.fullscreen=true;
         else if(a==L"--allow-same-monitor")o.sameMonitor=true;
         else if(a==L"--base-fps")o.base=integer(); else if(a==L"--duration")o.duration=integer();
         else throw std::runtime_error("Unknown argument. Use --list, --self-test, --window or --auto.");
     }
     require(o.base>=10&&o.base<=60&&o.duration>=0&&o.source>=-1&&o.fg>=-1,"Invalid option range.");
-    require(!o.warp||o.test,"WARP is self-test only.");
+    require(o.quality>=0&&o.quality<=2&&o.benchWidth>=64&&o.benchWidth<=4096&&o.benchHeight>=64&&o.benchHeight<=4096,"Invalid quality or benchmark dimensions.");
+    require(!o.warp||o.test||o.benchmark,"WARP is diagnostic only.");
     require(o.title.empty()||!o.automatic,"Choose --window or --auto, not both.");
     return o;
 }
@@ -237,6 +299,7 @@ static BOOL CALLBACK find_window(HWND w,LPARAM l) {
     if(lower(title).find(s.query)!=std::wstring::npos)s.matches.push_back(w);return TRUE;
 }
 static HWND target_window(Options const& o) {
+    if(o.hwnd){auto w=reinterpret_cast<HWND>(o.hwnd);require(IsWindow(w)&&IsWindowVisible(w)&&!IsIconic(w),"Invalid source window.");return w;}
     if(o.automatic) {
         std::cout<<"Focus the intended game window within five seconds.\n";
         std::this_thread::sleep_for(5s); HWND w=GetForegroundWindow();
@@ -297,7 +360,7 @@ static int live(Options const& opt,Adapter const& a,Gpu const& source,Gpu const&
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
     UINT w=static_cast<UINT>(size.Width),h=static_cast<UINT>(size.Height);
-    Pipeline p(source,fg,w,h);
+    auto p=std::make_unique<Pipeline>(source,fg,w,h);p->quality=static_cast<UINT>(opt.quality);
     HWND dest=preview(opt,a,src,w,h);
     auto dxgi=fg.dev.as<IDXGIDevice>();com_ptr<IDXGIAdapter> adapter;
     check_hresult(dxgi->GetAdapter(adapter.put()));com_ptr<IDXGIFactory> fact;
@@ -314,12 +377,14 @@ static int live(Options const& opt,Adapter const& a,Gpu const& source,Gpu const&
     session.StartCapture();
     auto start=Clock::now(),last=start-10s,lastLog=start;
     auto interval=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/opt.base));
-    int next=0; bool first=true; unsigned captured=0,presents=0,dropped=0;
-    double transfer=0,pair=0;
+    int next=0; bool first=true; unsigned captured=0,presents=0,dropped=0,generated=0,duplicates=0,cuts=0;
+    double transfer=0,pair=0,bytes=0;
+    auto lastQueued=start-10s,lastReal=start;
+
     auto present=[&](){
         com_ptr<ID3D11Texture2D> back;
         check_hresult(swap->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()));
-        fg.ctx->CopyResource(back.get(),p.result.get());
+        fg.ctx->CopyResource(back.get(),p->result.get());
         HRESULT hr=swap->Present(1,0);
         if(hr==DXGI_STATUS_OCCLUDED)throw std::runtime_error("Preview occluded; stop and restart.");
         check_hresult(hr);++presents;
@@ -328,41 +393,73 @@ static int live(Options const& opt,Adapter const& a,Gpu const& source,Gpu const&
     while(pump()&&IsWindow(src)) {
         auto now=Clock::now();
         if(opt.duration&&now-start>=std::chrono::seconds(opt.duration))break;
-        if(first&&now-start>10s)throw std::runtime_error("No captured frames after 10 seconds.");
+        if(now-lastReal>10s)throw std::runtime_error("No new unique frames for 10 seconds.");
         auto frame=pool.TryGetNextFrame();
-        if(!frame){std::this_thread::sleep_for(1ms);continue;}
-        // Drain stale captures rather than accumulating a latency queue.
-        for(int i=0;i<3;++i) {
-            auto newer=pool.TryGetNextFrame();if(!newer)break;
-            frame.Close();frame=std::move(newer);++dropped;
+        if(frame){
+            for(int i=0;i<3;++i){auto newer=pool.TryGetNextFrame();if(!newer)break;frame.Close();frame=std::move(newer);++dropped;}
+            auto content=frame.ContentSize();
+            if(content.Width!=size.Width||content.Height!=size.Height){
+                frame.Close();
+                if(content.Width<=0||content.Height<=0){std::this_thread::sleep_for(10ms);continue;}
+                size=content;w=static_cast<UINT>(size.Width);h=static_cast<UINT>(size.Height);
+                p.reset();p=std::make_unique<Pipeline>(source,fg,w,h);p->quality=static_cast<UINT>(opt.quality);
+                fg.ctx->ClearState();
+                check_hresult(swap->ResizeBuffers(0,w,h,DXGI_FORMAT_UNKNOWN,0));
+                pool.Recreate(winrt_device(source),DirectXPixelFormat::B8G8R8A8UIntNormalized,3,size);
+                first=true;next=0;lastReal=now;lastQueued=now-10s;
+                std::cout<<"RESIZE "<<w<<"x"<<h<<std::endl;continue;
+            }
+            if(now-lastQueued>=interval){
+                auto surface=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                com_ptr<ID3D11Texture2D> tex;check_hresult(surface->GetInterface(__uuidof(ID3D11Texture2D),tex.put_void()));
+                if(p->enqueue(tex.get(),now))lastQueued=now;else ++dropped;
+            }else ++dropped;
+            frame.Close();
         }
-        if(!first&&now-last<interval){frame.Close();++dropped;continue;}
-        auto content=frame.ContentSize();
-        require(content.Width==size.Width&&content.Height==size.Height,"Source resized; restart Mirage.");
-        auto surface=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-        com_ptr<ID3D11Texture2D> tex;check_hresult(surface->GetInterface(__uuidof(ID3D11Texture2D),tex.put_void()));
-        auto began=Clock::now();transfer+=p.upload(tex.get(),next);frame.Close();tex=nullptr;surface=nullptr;
-        auto elapsed=first?interval:now-last;
-        last=now;++captured;
-        if(!first) {
-            p.generate(1-next,next,true);
-            auto mid=Clock::now();present();
-            auto half=std::min(elapsed,interval*2)/2;
-            std::this_thread::sleep_until(mid+half);
-        }
-        p.generate(next,next,false);present();pair+=ms(Clock::now()-began);
-        first=false;next=1-next;
+        Clock::time_point at;double readback=0;
+        int ready=p->poll(next,at,readback);
+        if(ready==2){++duplicates;lastReal=now;}
+        if(ready==1){
+            auto began=Clock::now();transfer+=readback;bytes+=double(w)*h*4;
+            auto elapsed=first?interval:at-last;last=at;lastReal=now;++captured;
+            if(!first&&!p->cut) {
+                p->generate(1-next,next,true);
+                auto mid=Clock::now();present();++generated;
+                auto half=std::min(elapsed,interval*2)/2;
+                std::this_thread::sleep_until(mid+half);
+            }else if(!first)++cuts;
+            p->generate(next,next,false);present();pair+=ms(Clock::now()-began);
+            first=false;next=1-next;
+        }else std::this_thread::sleep_for(1ms);
         auto end=Clock::now();
-        if(end-lastLog>=2s) {
+        if(end-lastLog>=1s) {
             double seconds=std::chrono::duration<double>(end-lastLog).count();
-            std::cout<<std::fixed<<std::setprecision(2)<<"captured/s="<<captured/seconds
-              <<" Present calls/s="<<presents/seconds<<" skipped="<<dropped
-              <<" readback+upload CPU ms="<<transfer/std::max(1u,captured)
-              <<" pair wall ms="<<pair/std::max(1u,captured)<<"\n";
-            captured=presents=dropped=0;transfer=pair=0;lastLog=end;
+            std::cout<<std::fixed<<std::setprecision(2)<<"METRIC "<<captured/seconds<<","<<generated/seconds<<","<<presents/seconds
+              <<","<<dropped<<","<<duplicates<<","<<cuts<<","<<transfer/std::max(1u,captured)
+              <<","<<pair/std::max(1u,captured)<<","<<bytes/seconds/1000000.0<<std::endl;
+            captured=presents=dropped=generated=duplicates=cuts=0;transfer=pair=bytes=0;lastLog=end;
         }
     }
     session.Close();pool.Close();if(IsWindow(dest))DestroyWindow(dest);
+    return 0;
+}
+static int benchmark(Gpu const& s,Gpu const& f,Options const& o){
+    UINT w=static_cast<UINT>(o.benchWidth),h=static_cast<UINT>(o.benchHeight);
+    Pipeline p(s,f,w,h);p.quality=static_cast<UINT>(o.quality);
+    auto src=texture(s,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,0);
+    auto read=texture(f,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
+    std::vector<uint8_t> pixels(size_t(w)*h*4,0);
+    for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x){size_t k=(size_t(y)*w+x)*4;pixels[k]=pixels[k+1]=pixels[k+2]=pattern(int(x),int(y));pixels[k+3]=255;}
+    s.ctx->UpdateSubresource(src.get(),0,nullptr,pixels.data(),w*4,0);p.upload(src.get(),0);
+    constexpr int n=12;double upload=0,compute=0;
+    for(int i=0;i<n;++i){
+        upload+=p.upload(src.get(),1);
+        auto begin=Clock::now();p.generate(0,1,true);
+        f.ctx->CopyResource(read.get(),p.result.get());D3D11_MAPPED_SUBRESOURCE m{};
+        check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));f.ctx->Unmap(read.get(),0);
+        compute+=ms(Clock::now()-begin);
+    }
+    std::cout<<"BENCH "<<w<<","<<h<<","<<upload/n<<","<<compute/n<<","<<(double(w)*h*4)/(upload/n)/1000.0<<std::endl;
     return 0;
 }
 int wmain(int argc,wchar_t** argv) {
@@ -370,10 +467,10 @@ int wmain(int argc,wchar_t** argv) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         auto opt=parse(argc,argv);auto all=adapters();
-        if(opt.list||(!opt.test&&opt.title.empty()&&!opt.automatic)){list(all);return 0;}
+        if(opt.list||(!opt.test&&!opt.benchmark&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
         if(opt.warp) {
             std::cout<<"WARP synthetic test: no physical hardware validation.\n";
-            return self_test(make_gpu(nullptr,true),make_gpu(nullptr,true));
+            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);return opt.benchmark?benchmark(s,f,opt):self_test(s,f);
         }
         if(opt.source<0)opt.source=unique_vendor(all,0x1002);
         if(opt.fg<0)opt.fg=unique_vendor(all,0x10de);
@@ -383,7 +480,7 @@ int wmain(int argc,wchar_t** argv) {
         require(!(a.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&!(b.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE),"Software adapter not allowed.");
         std::wcout<<L"Source: "<<a.desc.Description<<L"\nFG: "<<b.desc.Description<<L"\n";
         auto s=make_gpu(a.ptr.get(),false),f=make_gpu(b.ptr.get(),false);
-        return opt.test?self_test(s,f):live(opt,b,s,f);
+        return opt.test?self_test(s,f):opt.benchmark?benchmark(s,f,opt):live(opt,b,s,f);
     }catch(winrt::hresult_error const& e){
         std::wcerr<<L"Mirage HRESULT 0x"<<std::hex<<static_cast<unsigned>(e.code())<<L": "<<e.message().c_str()<<L"\n";
     }catch(std::exception const& e){std::cerr<<"Mirage: "<<e.what()<<"\n";}

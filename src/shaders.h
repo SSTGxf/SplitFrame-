@@ -1,6 +1,6 @@
 #pragma once
 inline constexpr char kShaders[] = R"HLSL(
-cbuffer Config : register(b0) { uint width; uint height; uint mode; uint pad; };
+cbuffer Config : register(b0) { uint width; uint height; uint mode; uint quality; };
 Texture2D<float4> prevImage : register(t0);
 Texture2D<float4> nextImage : register(t1);
 Texture2D<float4> motionIn : register(t2);
@@ -29,8 +29,10 @@ void Estimate(uint3 id : SV_DispatchThreadID) {
     int2 best = int2(0,0);
     float residual = cost(origin,best);
     float score = residual;
-    [loop] for(int dy=-8;dy<=8;dy+=4)
-    [loop] for(int dx=-8;dx<=8;dx+=4) {
+    int radius=quality==0?8:quality==1?12:16;
+    int step=quality==2?2:4;
+    [loop] for(int dy=-radius;dy<=radius;dy+=step)
+    [loop] for(int dx=-radius;dx<=radius;dx+=step) {
         int2 d = int2(dx,dy);
         float r = cost(origin,d);
         float s = r + 0.0002 * float(abs(dx)+abs(dy));
