@@ -339,13 +339,19 @@ public:
         }else g.ctx->CopySubresourceRegion(slots[i].texture.get(),0,0,0,0,input,0,&box);
         g.ctx->Flush();slots[i].at=at;queue.push_back(i);return true;
     }
-    std::optional<Captured> poll(){
+    std::optional<Captured> poll(bool newest=false,unsigned* superseded=nullptr){
         if(queue.empty())return {};
-        auto& s=slots[queue.front()];
         D3D11_MAPPED_SUBRESOURCE m{};
-        auto hr=g.ctx->Map(s.texture.get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m);
-        if(hr==DXGI_ERROR_WAS_STILL_DRAWING)return {};
-        check_hresult(hr);
+        size_t selected=newest?queue.size()-1:0;
+        // Try the newest submitted copy first; never wait for GPU completion.
+        // If it is still busy, fall back to an older completed copy.
+        for(;;){
+            auto hr=g.ctx->Map(slots[queue[selected]].texture.get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m);
+            if(hr!=DXGI_ERROR_WAS_STILL_DRAWING){check_hresult(hr);break;}
+            if(selected==0)return {};
+            --selected;
+        }
+        auto& s=slots[queue[selected]];
         struct Unmap {ID3D11DeviceContext* c;ID3D11Texture2D* t;~Unmap(){c->Unmap(t,0);}} unmap{g.ctx.get(),s.texture.get()};
         Captured f;f.w=w;f.h=h;f.at=s.at;f.readbackMs=ms(Clock::now()-s.at);auto copyStart=Clock::now();
         if(!recycled.empty()){f.pixels=std::move(recycled.back());recycled.pop_back();}
@@ -358,7 +364,11 @@ public:
             auto p=f.pixels.data()+size_t(y*h/18)*pitch+size_t(x*w/32)*4;
             f.fingerprint.insert(f.fingerprint.end(),p,p+3);
         }
-        f.copyMs=ms(Clock::now()-copyStart);queue.pop_front();check_hresult(g.dev->GetDeviceRemovedReason());return f;
+        f.copyMs=ms(Clock::now()-copyStart);
+        if(superseded)*superseded+=static_cast<unsigned>(selected);
+        // All copies and any subsequent reuse are issued on this same immediate context.
+        for(size_t i=0;i<=selected;++i)queue.pop_front();
+        check_hresult(g.dev->GetDeviceRemovedReason());return f;
     }
 };
 static unsigned difference(std::vector<uint8_t> const& a,std::vector<uint8_t> const& b){
@@ -390,6 +400,24 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
         while(!(packet=transport.poll())&&Clock::now()<deadline)std::this_thread::sleep_for(1ms);
         require(packet.has_value()&&packet->pixels==pixels,"Asynchronous staging round-trip mismatch.");
         p.upload_cpu(packet->pixels.data(),i);
+    }
+    if(quality==0){
+        // Complete a burst before polling; newest-wins must skip the two older copies.
+        for(unsigned i=0;i<3;++i){
+            std::fill(pixels.begin(),pixels.end(),static_cast<uint8_t>(31+i));
+            s.ctx->UpdateSubresource(t.get(),0,nullptr,pixels.data(),W*4,0);
+            require(transport.enqueue(t.get(),Clock::now()),"Burst enqueue failed.");
+        }
+        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT,0};com_ptr<ID3D11Query> done;
+        check_hresult(s.dev->CreateQuery(&qd,done.put()));
+        s.ctx->End(done.get());s.ctx->Flush();
+        auto deadline=Clock::now()+10s;
+        HRESULT ready=S_FALSE;
+        while((ready=s.ctx->GetData(done.get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH))==S_FALSE&&Clock::now()<deadline)std::this_thread::sleep_for(1ms);
+        check_hresult(ready);require(ready==S_OK,"Burst completion timeout.");
+        unsigned stale=0;auto newest=transport.poll(true,&stale);
+        require(newest&&newest->pixels==pixels&&stale==2&&!transport.poll(),"Newest-wins burst readback failed.");
+        std::cout<<"Newest-wins staging burst passed (2 superseded copies)\n";
     }
     p.generate(0,1,true);
     auto read=texture(f,W,H,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
@@ -536,7 +564,7 @@ class CaptureProducer {
     std::mutex mutex;
     std::deque<Captured> ready;
     std::exception_ptr failure;
-    std::atomic_uint skipped{0},dupes{0},arrivals{0},uniqueReady{0};
+    std::atomic_uint skipped{0},dupes{0},arrivals{0},uniqueReady{0},ringFull{0},ringSuperseded{0};
     std::atomic_bool finished{false};
     std::jthread thread;
     void run(std::stop_token stop){
@@ -561,6 +589,21 @@ class CaptureProducer {
                     {std::lock_guard lock(mutex);skipped+=static_cast<unsigned>(ready.size());ready.clear();}
                     prior.clear();next=Clock::now();
                 }
+                unsigned stale=0;
+                bool delivered=false;
+                if(auto p=ring->poll(true,&stale)){
+                    delivered=true;
+                    skipped+=stale;ringSuperseded+=stale;
+                    bool same=!prior.empty()&&difference(prior,p->fingerprint)==0;
+                    if(same)++dupes;
+                    if(same&&dedupe){ring->recycle(std::move(p->pixels));}
+                    else{
+                        prior=p->fingerprint;++uniqueReady;
+                        std::lock_guard lock(mutex);
+                        if(ready.size()>=2){ring->recycle(std::move(ready.front().pixels));ready.pop_front();++skipped;}
+                        ready.push_back(std::move(*p));
+                    }
+                }
                 auto now=Clock::now();auto frame=pool.TryGetNextFrame();
                 if(frame){
                     ++arrivals;
@@ -578,21 +621,11 @@ class CaptureProducer {
                     if(now+1ms>=next){
                         auto surface=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
                         com_ptr<ID3D11Texture2D> tex;check_hresult(surface->GetInterface(__uuidof(ID3D11Texture2D),tex.put_void()));
-                        if(ring->enqueue(tex.get(),now)){if(next<now-interval)next=now;next+=interval;}else ++skipped;
+                        if(ring->enqueue(tex.get(),now)){if(next<now-interval)next=now;next+=interval;}else {++skipped;++ringFull;}
                     }else ++skipped;
                     frame.Close();
                 }
-                if(auto p=ring->poll()){
-                    bool same=!prior.empty()&&difference(prior,p->fingerprint)==0;
-                    if(same)++dupes;
-                    if(same&&dedupe){ring->recycle(std::move(p->pixels));}
-                    else{
-                        prior=p->fingerprint;++uniqueReady;
-                        std::lock_guard lock(mutex);
-                        if(ready.size()>=2){ring->recycle(std::move(ready.front().pixels));ready.pop_front();++skipped;}
-                        ready.push_back(std::move(*p));
-                    }
-                }else std::this_thread::sleep_for(1ms);
+                if(!frame&&!delivered)std::this_thread::sleep_for(1ms);
             }
             session.Close();pool.Close();source.ctx->ClearState();source.ctx->Flush();
         }catch(...){std::lock_guard lock(mutex);failure=std::current_exception();}
@@ -613,6 +646,8 @@ public:
     unsigned get_duplicates(){return dupes.exchange(0);}
     unsigned get_arrivals(){return arrivals.exchange(0);}
     unsigned get_ready(){return uniqueReady.exchange(0);}
+    unsigned get_ring_full(){return ringFull.exchange(0);}
+    unsigned get_ring_superseded(){return ringSuperseded.exchange(0);}
     bool done()const{return finished.load();}
 };
 #include "hud.h"
@@ -775,6 +810,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
               <<","<<dropped<<","<<duplicates<<","<<cuts<<","<<transfer/std::max(1u,captured)
               <<","<<pair/std::max(1u,captured)<<","<<bytes/seconds/1000000.0<<","<<(gpuCount?gpuMs/gpuCount:-1.0)
               <<","<<ss.util<<","<<ss.temp<<","<<fs.util<<","<<fs.temp<<","<<(sb>=0?sb*100:-1)<<","<<(fb>=0?fb*100:-1)<<","<<readbackMs/std::max(1u,captured)<<","<<copyMs/std::max(1u,captured)<<","<<uploadMs/std::max(1u,captured)<<","<<presentMs/std::max(1u,attempts)<<","<<queueMs/std::max(1u,captured)<<","<<presentDrops<<","<<w<<","<<h<<","<<producer.get_arrivals()/seconds<<","<<producer.get_ready()/seconds<<std::endl;
+            auto full=producer.get_ring_full(),stale=producer.get_ring_superseded();
+            if(full||stale)std::cout<<"CAPTURE STATUS stagingFullDrops="<<full<<" supersededReadbacks="<<stale<<std::endl;
             if(captured&&generated==0)std::cout<<"FG STATUS zero accepted midpoint presents: captured="<<captured<<" attempted="<<fgAttempts<<" presentRejected="<<fgPresentDrops<<" warmup="<<warmupFrames<<" paused="<<pausedFrames<<" sceneCuts="<<cuts<<" late="<<lateFrames<<std::endl;
             else if(lateFrames&&fgAttempts)std::cout<<"FG STATUS late source frames="<<lateFrames<<" midpoint attempts="<<fgAttempts<<" accepted="<<generated<<" rejected="<<fgPresentDrops<<std::endl;
             fgAttempts=fgPresentDrops=lateFrames=warmupFrames=pausedFrames=0;

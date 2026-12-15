@@ -1,4 +1,4 @@
-# SplitFrame Studio / Mirage v0.4.0 (experimental)
+# SplitFrame Studio / Mirage v0.4.2 (experimental)
 
 External dual-GPU frame interpolation without game modifications or injection. v0.2 was tested on RX 5700 XT + GTX 570 with 5 unique captures/s and 10 Present calls/s; the observed 262.6 ms capture-to-upload CPU wall time and 181.6 ms pair time motivated this update. These are not actual scanout FPS or input latency.
 
@@ -51,3 +51,6 @@ Native Advanced HUD follows the approved graphite/purple 380×560 concept: captu
 
 ## v0.4.1 — midpoint starvation correction
 The v0.4 late-frame veto could suppress every midpoint when readback/transfer was slow. Remove that veto: interpolate each eligible pair even when late, while retaining bounded newest-frame queues, pause and scene-cut protection. FG STATUS reports attempted and rejected midpoint presents, warmup, pause, cuts and late frames when output is zero. This restores the intended scheduling path, not proof of physical output or performance. Mirage's output window is separate from the game swap chain; game RTSS FPS does not include its frames. Test using the visible Mirage preview first, then experimental same-window presentation.
+
+## v0.4.2 — Capture recovery
+Live capture drains the staging ring before submitting another copy, tries the newest ready staging copy without blocking, discards older superseded copies and counts ring-full drops separately in CAPTURE STATUS. FIFO remains available for synthetic diagnostics. The WARP motion self-test now also verifies a three-copy burst returns the newest payload and counts two superseded copies. These changes bound avoidable stale CPU handoff work; they cannot preempt an already queued GPU copy, and physical WGC contention/latency improvements remain unverified. No UI layout or METRIC schema changes.
