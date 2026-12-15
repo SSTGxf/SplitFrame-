@@ -411,7 +411,7 @@ struct Options {
     bool list=false,test=false,warp=false,automatic=false,fullscreen=false,sameMonitor=false;
     int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720;
     bool overlay=false,vsync=false;
-    uintptr_t hwnd=0; bool benchmark=false,scaleTest=false; int benchWidth=1280,benchHeight=720;
+    uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent;
 };
 static Options parse(int argc,wchar_t** argv) {
@@ -431,6 +431,7 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--output")o.output=value();
         else if(a==L"--stop-event")o.stopEvent=value();
         else if(a==L"--benchmark")o.benchmark=true;
+        else if(a==L"--compare"){o.compare=true;o.benchmark=true;}
         else if(a==L"--scale-test")o.scaleTest=true;
         else if(a==L"--width")o.benchWidth=integer();
         else if(a==L"--height")o.benchHeight=integer();
@@ -751,6 +752,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wcout<<L"Source: "<<a.desc.Description<<L"\nFG: "<<b.desc.Description<<L"\n";
         auto s=make_gpu(a.ptr.get(),false),f=make_gpu(b.ptr.get(),false);
         if(opt.scaleTest)return scale_test(s);
+        if(opt.compare){std::cout<<"Selected GPU roles:"<<std::endl;benchmark(s,f,opt);std::cout<<"Reversed GPU roles:"<<std::endl;return benchmark(f,s,opt);}
         return opt.test?self_test(s,f,static_cast<UINT>(opt.quality)):opt.benchmark?benchmark(s,f,opt):live(opt,b,a,s,f);
     }catch(winrt::hresult_error const& e){
         std::wcerr<<L"Mirage HRESULT 0x"<<std::hex<<static_cast<unsigned>(e.code())<<L": "<<e.message().c_str()<<L"\n";

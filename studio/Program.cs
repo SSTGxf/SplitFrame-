@@ -4,6 +4,8 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using System.Drawing.Drawing2D;
+using Microsoft.Web.WebView2.WinForms;
+using Microsoft.Web.WebView2.Core;
 
 namespace SplitFrameStudio;
 
@@ -27,6 +29,9 @@ public sealed class Profile
     public int Cap {get;set;} = 60;
     public string Output {get;set;} = "";
     public bool Fullscreen {get;set;}
+    public int TransferHeight {get;set;} = 720;
+    public bool Overlay {get;set;}
+    public bool Vsync {get;set;}
     public bool Auto {get;set;}
     public override string ToString() => Name;
 }
@@ -77,6 +82,9 @@ internal sealed class Studio : Form
     TextBox? nameBox,exeBox,hardwareText;
     Button? startButton;
     Process? worker;
+    WebView2? web;
+    bool webReady=false;
+    readonly JsonSerializerOptions jsonOptions=new(){PropertyNamingPolicy=JsonNamingPolicy.CamelCase};
     EventWaitHandle? stopEvent;
     int targetPid=0,suppressedPid=0;
     bool diagnostic=false, busy=false, loading=false, closing=false;
@@ -86,7 +94,7 @@ internal sealed class Studio : Form
 
     public Studio(bool startTray)
     {
-        Text="SplitFrame Studio • Mirage v0.2";
+        Text="SplitFrame Studio • Mirage v0.3";
         Size=new Size(1180,790); MinimumSize=new Size(900,650); StartPosition=FormStartPosition.CenterScreen;
         BackColor=Bg;ForeColor=TextColor;Font=new Font("Segoe UI",10);
         Directory.CreateDirectory(root);LoadPrefs();
@@ -111,7 +119,143 @@ internal sealed class Studio : Form
         Resize+=(_,_)=>{if(WindowState==FormWindowState.Minimized&&prefs.MinimizeToTray)Hide();};
         FormClosing+=(_,_)=>{closing=true;timer.Stop();Stop(false);SavePrefs();tray.Visible=false;tray.Dispose();};
         timer.Tick+=(_,_)=>Tick();
-        Shown+=async (_,_)=>{ShowPage("Dashboard");await RefreshHardware();RefreshWindows();timer.Start();if(startTray){WindowState=FormWindowState.Minimized;Hide();}};
+        Shown+=async (_,_)=>{ShowPage("Dashboard");await RefreshHardware();RefreshWindows();await InitWeb();timer.Start();if(startTray){WindowState=FormWindowState.Minimized;Hide();}};
+    }
+    async Task InitWeb()
+    {
+        try{
+            var env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(root,"WebView"));
+            web=new WebView2{Dock=DockStyle.Fill,DefaultBackgroundColor=Bg};
+            Controls.Add(web);web.BringToFront();
+            await web.EnsureCoreWebView2Async(env);
+            var core=web.CoreWebView2;
+            core.Settings.AreDevToolsEnabled=false;core.Settings.AreDefaultContextMenusEnabled=false;
+            core.Settings.AreHostObjectsAllowed=false;core.Settings.IsStatusBarEnabled=false;
+            bool initial=true;
+            core.NavigationStarting+=(_,e)=>{if(!initial||e.Uri!="about:blank")e.Cancel=true;};
+            core.NewWindowRequested+=(_,e)=>e.Handled=true;
+            core.NavigationCompleted+=(_,e)=>{initial=false;if(!e.IsSuccess)Append("Web UI navigation failed.");};
+            core.WebMessageReceived+=async (_,e)=>{
+                if(e.Source!="about:blank")return;
+                try{using var j=JsonDocument.Parse(e.WebMessageAsJson);await WebAction(j.RootElement);}
+                catch(Exception ex){WebToast(ex.Message);}
+                PushWeb(true);
+            };
+            using var stream=typeof(Studio).Assembly.GetManifestResourceStream("SplitFrameStudio.Studio.html")??throw new InvalidOperationException("Missing approved UI resource.");
+            using var reader=new StreamReader(stream);
+            core.NavigateToString(reader.ReadToEnd());
+            foreach(Control c in Controls)if(c!=web)c.Hide();
+            sourceBox=fgBox=windowBox=qualityBox=outputBox=null;games=null;nameBox=exeBox=hardwareText=null;capBox=null;fullBox=autoProfile=null;startButton=null;
+        }catch(Exception e){
+            web?.Dispose();web=null;
+            MessageBox.Show("WebView2 UI unavailable; using basic native fallback. Install Microsoft Edge WebView2 Runtime if needed.\n"+e.Message);
+        }
+    }
+    void WebToast(string message)
+    {
+        if(webReady&&web?.CoreWebView2!=null&&!closing)
+            web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new{type="toast",text=message},jsonOptions));
+        Append(message);
+    }
+    void PushWeb(bool force=false)
+    {
+        if(!webReady||web?.CoreWebView2==null||closing)return;
+        var p=Selected??new Profile();
+        int si=FindAdapter(p.Source,"vendor=0x1002"),fi=FindAdapter(p.FG,"vendor=0x10de");
+        int Index(int n)=>n>=0&&n<adapters.Count?adapters[n].Index:-1;
+        double[] metrics=Array.Empty<double>();
+        if(worker!=null&&!diagnostic){
+            var parts=lastMetric.Split(',');if(parts.Length==24&&parts.All(x=>double.TryParse(x,NumberStyles.Float,CultureInfo.InvariantCulture,out _)))
+                metrics=parts.Select(x=>double.Parse(x,CultureInfo.InvariantCulture)).ToArray();
+        }
+        var payload=new{type="state",force,state=new{
+            games=prefs.Games,selected=prefs.Selected,adapters=adapters.Select(a=>new{a.Index,a.Label,a.Identity,outputs=outputs.GetValueOrDefault(a.Index)??new List<string>()}),
+            windows,metric=metrics,captureHistory=captureHistory.ToArray(),presentHistory=presentHistory.ToArray(),hardware,log=log.Text,
+            running=worker!=null,diagnostic,activeGame=worker!=null?manualProfile?.Name:null,
+            auto=prefs.Auto,startup=prefs.StartWithWindows,minimize=prefs.MinimizeToTray,
+            sourceIndex=Index(si),fgIndex=Index(fi)
+        }};
+        try{web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(payload,jsonOptions));}catch(InvalidOperationException){}
+    }
+    async Task WebAction(JsonElement j)
+    {
+        string Str(string k)=>j.TryGetProperty(k,out var v)?v.GetString()??"":"";
+        int Num(string k,int def=-1)=>j.TryGetProperty(k,out var v)&&v.TryGetInt32(out int n)?n:def;
+        switch(Str("action")){
+            case "ready":webReady=true;break;
+            case "browse":
+                using(var d=new OpenFileDialog{Filter="Windows executable|*.exe"})if(d.ShowDialog()==DialogResult.OK)
+                    web!.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new{type="browse",path=d.FileName},jsonOptions));
+                break;
+            case "saveGame":{
+                string exe=Str("exe"),name=Str("name");int i=Num("index");
+                if(!File.Exists(exe)||!exe.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)||string.IsNullOrWhiteSpace(name)){WebToast("Choose an existing executable and game name.");break;}
+                if(i>=0&&i<prefs.Games.Count){var p=prefs.Games[i];p.Name=name;p.Exe=exe;p.Quality=Math.Clamp(Num("quality",0),0,2);}
+                else{prefs.Games.Add(new Profile{Name=name,Exe=exe,Quality=Math.Clamp(Num("quality",0),0,2)});i=prefs.Games.Count-1;}
+                prefs.Selected=i;SavePrefs();break;
+            }
+            case "select":{int i=Num("index");if(i>=0&&i<prefs.Games.Count){prefs.Selected=i;SavePrefs();}break;}
+            case "remove":{int i=Num("index");if(worker==null&&i>=0&&i<prefs.Games.Count){prefs.Games.RemoveAt(i);prefs.Selected=Math.Min(prefs.Selected,prefs.Games.Count-1);SavePrefs();}break;}
+            case "useWindow":{
+                if(!j.TryGetProperty("handle",out var h)||!h.TryGetInt64(out long handle))break;
+                var w=windows.FirstOrDefault(x=>x.Handle==handle);if(w==null)break;
+                int i=prefs.Games.FindIndex(x=>string.Equals(x.Exe,w.Exe,StringComparison.OrdinalIgnoreCase));
+                if(i<0){prefs.Games.Add(new Profile{Name=w.Title,Exe=w.Exe});i=prefs.Games.Count-1;}
+                prefs.Selected=i;SavePrefs();break;
+            }
+            case "refreshWindows":RefreshWindows();break;
+            case "refreshHardware":await RefreshHardware();break;
+            case "start":{
+                if(worker!=null)break;
+                RefreshWindows();var p=Selected;
+                if(p==null){WebToast("Add a game profile first.");break;}
+                var w=windows.FirstOrDefault(x=>string.Equals(x.Exe,p.Exe,StringComparison.OrdinalIgnoreCase));
+                if(w==null){WebToast("Start the game in borderless or windowed mode first.");break;}
+                StartGame(p,w);break;
+            }
+            case "stop":Stop(true);break;
+            case "launch":Launch();break;
+            case "test":StartDiagnostic(false,1280,720);break;
+            case "bench":{int h=Num("height",720);if(h==720||h==1080)StartDiagnostic(true,h*16/9,h);break;}
+            case "compare":{
+                if(worker!=null){WebToast("Stop the current session first.");break;}
+                var p=Selected??new Profile();if(Pair(p,out int s,out int f))
+                    Run(new List<string>{"--compare","--source",s.ToString(),"--fg",f.ToString(),"--width","1280","--height","720"},true);
+                break;
+            }
+            case "export":Export();break;
+            case "folder":Process.Start(new ProcessStartInfo(root){UseShellExecute=true});break;
+            case "swap":{
+                var p=Selected;if(p==null)break;
+                int si=FindAdapter(p.Source,"vendor=0x1002"),fi=FindAdapter(p.FG,"vendor=0x10de");
+                if(si>=0&&fi>=0&&si!=fi){p.Source=adapters[fi].Identity;p.FG=adapters[si].Identity;p.Output="";SavePrefs();}else WebToast("Select two available GPUs first.");break;
+            }
+            case "config":{
+                string key=Str("key"),v=Str("value");var p=Selected;
+                bool on=v=="true";int.TryParse(v,out int n);
+                switch(key){
+                    case "auto":prefs.Auto=on;break;
+                    case "minimize":prefs.MinimizeToTray=on;break;
+                    case "startup":
+                        using(var reg=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run")){
+                            if(on)reg.SetValue("SplitFrameStudio","\""+Application.ExecutablePath+"\" --tray");else reg.DeleteValue("SplitFrameStudio",false);
+                        }prefs.StartWithWindows=on;break;
+                    default:
+                        if(p==null){WebToast("Add a profile first.");break;}
+                        switch(key){
+                            case "source":if(v==""||adapters.Any(a=>a.Identity==v))p.Source=v;break;
+                            case "fg":if(v==""||adapters.Any(a=>a.Identity==v)){p.FG=v;p.Output="";}break;
+                            case "quality":p.Quality=Math.Clamp(n,0,2);break;
+                            case "cap":p.Cap=Math.Clamp(n,10,60);break;
+                            case "transferHeight":if(n==0||n==540||n==720||n==1080)p.TransferHeight=n;break;
+                            case "mode":p.Fullscreen=n==1;p.Overlay=n==2;break;
+                            case "output":p.Output=v;break;
+                            case "vsync":p.Vsync=on;break;
+                            case "profileAuto":p.Auto=on;break;
+                        }break;
+                }SavePrefs();break;
+            }
+        }
     }
     void LoadPrefs()
     {
@@ -356,9 +500,9 @@ internal sealed class Studio : Form
     {
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
-        if(p.Fullscreen)args.Add("--fullscreen");if(!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});
+        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(p.Vsync)args.Add("--vsync");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
         targetPid=w.Pid;manualProfile=p;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";
-        csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct");
+        csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height");
         try{
             string eventName=@"Local\SplitFrame.Stop."+Guid.NewGuid().ToString("N");
             stopEvent=new EventWaitHandle(false,EventResetMode.ManualReset,eventName);
@@ -417,7 +561,7 @@ internal sealed class Studio : Form
     void Tick()
     {
         if(closing)return;
-        RefreshWindows();
+        RefreshWindows();PushWeb();
         if(suppressedPid!=0&&!windows.Any(w=>w.Pid==suppressedPid))suppressedPid=0;
         if(worker!=null&&!diagnostic&&targetPid!=0&&!windows.Any(w=>w.Pid==targetPid)){Stop(false);return;}
         if(worker!=null||busy||!prefs.Auto)return;
@@ -432,19 +576,21 @@ internal sealed class Studio : Form
         status.ForeColor=worker==null?Muted:Green;
         if(startButton!=null)startButton.Text=worker==null?"Start frame generation":"Stop Mirage";
         activeGame.Text=worker==null?"No active capture":diagnostic?"Running GPU diagnostics":manualProfile?.Name??"Active capture";
+        if(worker==null){lastMetric="No active capture";captureHistory.Clear();presentHistory.Clear();UpdateMetrics(null);}
+        PushWeb(true);
     }
     void Append(string msg)
     {
         if(closing||log.IsDisposed)return;
         log.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+msg+Environment.NewLine);
-        if(log.TextLength>40000)log.Text=log.Text[^30000..];
+        if(log.TextLength>40000)log.Text=log.Text[^30000..];PushWeb();
     }
     void UpdateMetrics(string? data)
     {
         var v=(data??lastMetric).Split(',');
-        double[] n=new double[16];
-        bool valid=v.Length==16;
-        if(valid)for(int i=0;i<16;i++)valid &= double.TryParse(v[i],NumberStyles.Float,CultureInfo.InvariantCulture,out n[i]);
+        double[] n=new double[24];
+        bool valid=v.Length==24;
+        if(valid)for(int i=0;i<24;i++)valid &= double.TryParse(v[i],NumberStyles.Float,CultureInfo.InvariantCulture,out n[i]);
         string V(int i)=>valid?n[i].ToString("0.0",CultureInfo.InvariantCulture):"—";
         capture.Text="CAPTURE  "+V(0)+" fps     ";generated.Text="FG  "+V(1)+" fps     ";presented.Text="PRESENT  "+V(2)+" fps";
         dropped.Text="SKIPPED  "+V(3)+"     ";transfer.Text="TRANSFER  "+V(6)+" ms     ";pair.Text="PAIR  "+V(7)+" ms     ";throughput.Text="PAYLOAD  "+V(8)+" MB/s     ";gpuTime.Text="FG GPU  "+(valid&&n[9]>=0?V(9):"—")+" ms";
@@ -452,7 +598,7 @@ internal sealed class Studio : Form
         string Sensor(int i)=>valid&&n[i]>=0?V(i):"—";
         sourceSensors.Text="SOURCE  "+Sensor(10)+"% / "+Sensor(11)+"°C / budget "+Sensor(14)+"%     ";
         fgSensors.Text="FG  "+Sensor(12)+"% / "+Sensor(13)+"°C / budget "+Sensor(15)+"%";
-        chart.Invalidate();
+        chart.Invalidate();PushWeb();
     }
     void DrawChart(object? sender,PaintEventArgs e)
     {
