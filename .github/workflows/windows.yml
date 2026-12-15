@@ -9,24 +9,28 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
       - name: Configure
         run: cmake -S . -B build -A x64
       - name: Compile
         run: cmake --build build --config Release
-      - name: Synthetic motion and transfer test (WARP only)
+      - name: Synthetic motion and transfer tests (WARP only)
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Publish Studio
+        run: dotnet publish studio/SplitFrameStudio.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o out
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item build/Release/Mirage.exe out/
           Copy-Item README.md out/
-          (Get-FileHash out/Mirage.exe -Algorithm SHA256).Hash | Set-Content out/SHA256.txt
+          (Get-FileHash out/*.exe -Algorithm SHA256 | Format-Table -AutoSize | Out-String) | Set-Content out/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: SplitFrame-Mirage-Windows-x64
+          name: SplitFrame-Studio-Windows-x64
           path: out/
           if-no-files-found: error
