@@ -15,7 +15,7 @@ Download the successful Windows Actions artifact, extract the entire folder, and
 - GPU downsampling on source before staging readback (540/720/1080/native, optional adaptive height). Aspect ratio preserved. Display stretches the lower-resolution result; no native-detail reconstruction.
 - Reusable CPU frame buffers, three-slot source staging and two-packet newest-wins handoff, independent capture/presentation threads.
 - Flip-sequential swap chain with legacy-discard fallback; optional nonblocking Present, drop accounting and pacing without additional half-frame sleep after blocking VSync.
-- Timing: readback-ready wall time, CPU copy, handoff queue, upload call, GPU interpolation timestamps, Present call, actual transfer dimensions. The timing breakdown is approximate; copy readiness includes queueing.
+- Timing: readback-ready wall time, CPU copy, handoff queue, upload call, GPU interpolation timestamps, Present call, actual transfer dimensions, raw WGC arrival rate, and source-ready unique frame rate (before FG handoff). The timing breakdown is approximate; copy readiness includes queueing.
 - Experimental same-window topmost preview with no activation, best-effort hit-test passthrough, foreground tracking and capture exclusion. **Mouse passthrough across processes, occlusion behavior, input latency and same-monitor scanout remain unqualified.** No input forwarding/injection. If it interferes with gameplay, F12 and return to separate display.
 - Driver sensors and PCIe PnP snapshots when supported, process VRAM budget guard, game profiles and tray, genuine hardware tests and CSV export.
 - Restored approved HTML/CSS, real host bridge, no simulated data, clear stale metrics when stopped.

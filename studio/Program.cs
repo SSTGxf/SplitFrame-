@@ -166,7 +166,7 @@ internal sealed class Studio : Form
         int Index(int n)=>n>=0&&n<adapters.Count?adapters[n].Index:-1;
         double[] metrics=Array.Empty<double>();
         if(worker!=null&&!diagnostic){
-            var parts=lastMetric.Split(',');if(parts.Length==24&&parts.All(x=>double.TryParse(x,NumberStyles.Float,CultureInfo.InvariantCulture,out _)))
+            var parts=lastMetric.Split(',');if(parts.Length==26&&parts.All(x=>double.TryParse(x,NumberStyles.Float,CultureInfo.InvariantCulture,out _)))
                 metrics=parts.Select(x=>double.Parse(x,CultureInfo.InvariantCulture)).ToArray();
         }
         var payload=new{type="state",force,state=new{
@@ -504,7 +504,7 @@ internal sealed class Studio : Form
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
         if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(p.Vsync)args.Add("--vsync");if(p.Hud)args.Add("--hud");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
         targetPid=w.Pid;manualProfile=new Profile{Name=p.Name};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";
-        csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height");
+        csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height,wgc_arrivals_fps,source_ready_fps");
         try{
             string eventName=@"Local\SplitFrame.Stop."+Guid.NewGuid().ToString("N");
             stopEvent=new EventWaitHandle(false,EventResetMode.ManualReset,eventName);
@@ -590,9 +590,9 @@ internal sealed class Studio : Form
     void UpdateMetrics(string? data)
     {
         var v=(data??lastMetric).Split(',');
-        double[] n=new double[24];
-        bool valid=v.Length==24;
-        if(valid)for(int i=0;i<24;i++)valid &= double.TryParse(v[i],NumberStyles.Float,CultureInfo.InvariantCulture,out n[i]);
+        double[] n=new double[26];
+        bool valid=v.Length==26;
+        if(valid)for(int i=0;i<26;i++)valid &= double.TryParse(v[i],NumberStyles.Float,CultureInfo.InvariantCulture,out n[i]);
         string V(int i)=>valid?n[i].ToString("0.0",CultureInfo.InvariantCulture):"—";
         capture.Text="CAPTURE  "+V(0)+" fps     ";generated.Text="FG  "+V(1)+" fps     ";presented.Text="PRESENT  "+V(2)+" fps";
         dropped.Text="SKIPPED  "+V(3)+"     ";transfer.Text="TRANSFER  "+V(6)+" ms     ";pair.Text="PAIR  "+V(7)+" ms     ";throughput.Text="PAYLOAD  "+V(8)+" MB/s     ";gpuTime.Text="FG GPU  "+(valid&&n[9]>=0?V(9):"—")+" ms";

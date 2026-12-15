@@ -526,7 +526,7 @@ class CaptureProducer {
     std::mutex mutex;
     std::deque<Captured> ready;
     std::exception_ptr failure;
-    std::atomic_uint skipped{0},dupes{0};
+    std::atomic_uint skipped{0},dupes{0},arrivals{0},uniqueReady{0};
     std::atomic_bool finished{false};
     std::jthread thread;
     void run(std::stop_token stop){
@@ -553,7 +553,8 @@ class CaptureProducer {
                 }
                 auto now=Clock::now();auto frame=pool.TryGetNextFrame();
                 if(frame){
-                    for(int i=0;i<3;++i){auto n=pool.TryGetNextFrame();if(!n)break;frame.Close();frame=std::move(n);++skipped;}
+                    ++arrivals;
+                    for(int i=0;i<3;++i){auto n=pool.TryGetNextFrame();if(!n)break;++arrivals;frame.Close();frame=std::move(n);++skipped;}
                     auto content=frame.ContentSize();
                     if(content.Width!=size.Width||content.Height!=size.Height){
                         frame.Close();
@@ -574,7 +575,7 @@ class CaptureProducer {
                 if(auto p=ring->poll()){
                     if(!prior.empty()&&difference(prior,p->fingerprint)==0){++dupes;ring->recycle(std::move(p->pixels));}
                     else{
-                        prior=p->fingerprint;
+                        prior=p->fingerprint;++uniqueReady;
                         std::lock_guard lock(mutex);
                         if(ready.size()>=2){ring->recycle(std::move(ready.front().pixels));ready.pop_front();++skipped;}
                         ready.push_back(std::move(*p));
@@ -598,6 +599,8 @@ public:
     void set_height(int height){requestedHeight.store(height);}
     unsigned get_skipped(){return skipped.exchange(0);}
     unsigned get_duplicates(){return dupes.exchange(0);}
+    unsigned get_arrivals(){return arrivals.exchange(0);}
+    unsigned get_ready(){return uniqueReady.exchange(0);}
     bool done()const{return finished.load();}
 };
 static LRESULT CALLBACK hud_proc(HWND w,UINT m,WPARAM a,LPARAM b){
@@ -768,7 +771,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             std::cout<<std::fixed<<std::setprecision(2)<<"METRIC "<<captured/seconds<<","<<generated/seconds<<","<<presents/seconds
               <<","<<dropped<<","<<duplicates<<","<<cuts<<","<<transfer/std::max(1u,captured)
               <<","<<pair/std::max(1u,captured)<<","<<bytes/seconds/1000000.0<<","<<(gpuCount?gpuMs/gpuCount:-1.0)
-              <<","<<ss.util<<","<<ss.temp<<","<<fs.util<<","<<fs.temp<<","<<(sb>=0?sb*100:-1)<<","<<(fb>=0?fb*100:-1)<<","<<readbackMs/std::max(1u,captured)<<","<<copyMs/std::max(1u,captured)<<","<<uploadMs/std::max(1u,captured)<<","<<presentMs/std::max(1u,attempts)<<","<<queueMs/std::max(1u,captured)<<","<<presentDrops<<","<<w<<","<<h<<std::endl;
+              <<","<<ss.util<<","<<ss.temp<<","<<fs.util<<","<<fs.temp<<","<<(sb>=0?sb*100:-1)<<","<<(fb>=0?fb*100:-1)<<","<<readbackMs/std::max(1u,captured)<<","<<copyMs/std::max(1u,captured)<<","<<uploadMs/std::max(1u,captured)<<","<<presentMs/std::max(1u,attempts)<<","<<queueMs/std::max(1u,captured)<<","<<presentDrops<<","<<w<<","<<h<<","<<producer.get_arrivals()/seconds<<","<<producer.get_ready()/seconds<<std::endl;
             captured=presents=dropped=generated=duplicates=cuts=gpuCount=0;transfer=pair=bytes=gpuMs=readbackMs=copyMs=uploadMs=presentMs=queueMs=0;presentDrops=attempts=0;lastLog=end;
         }
     }
@@ -791,13 +794,17 @@ static double benchmark_score(Gpu const& s,Gpu const& f,Options const& o){
     UINT w=static_cast<UINT>(o.benchWidth),h=static_cast<UINT>(o.benchHeight);
     Pipeline p(s,f,w,h);p.quality=static_cast<UINT>(o.quality);p.block=o.quality==0?32u:16u;
     auto src=texture(s,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,0);
+    auto shifted=texture(s,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,0);
     auto read=texture(f,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
     std::vector<uint8_t> pixels(size_t(w)*h*4,0);
     for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x){size_t k=(size_t(y)*w+x)*4;pixels[k]=pixels[k+1]=pixels[k+2]=pattern(int(x),int(y));pixels[k+3]=255;}
     s.ctx->UpdateSubresource(src.get(),0,nullptr,pixels.data(),w*4,0);p.upload(src.get(),0);
+    // A moving pattern exercises the motion search rather than measuring only the stationary fast path.
+    for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x){size_t k=(size_t(y)*w+x)*4;pixels[k]=pixels[k+1]=pixels[k+2]=pattern(int(x)-8,int(y));}
+    s.ctx->UpdateSubresource(shifted.get(),0,nullptr,pixels.data(),w*4,0);
     constexpr int n=12;double upload=0,compute=0;
     for(int i=0;i<n;++i){
-        upload+=p.upload(src.get(),1);
+        upload+=p.upload(shifted.get(),1);
         auto begin=Clock::now();p.generate(0,1,true);
         f.ctx->CopyResource(read.get(),p.result.get());D3D11_MAPPED_SUBRESOURCE m{};
         check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));f.ctx->Unmap(read.get(),0);
