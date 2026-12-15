@@ -5,6 +5,7 @@ struct DeliveryStats {
     double maxPollGapMs=0,maxFenceAgeMs=0;unsigned shedPairs=0,deadlineMisses=0,failedPhases=0;
     std::vector<double> intervals;
     double realAge=0;unsigned realDueMisses=0;
+    double productionMs=0;unsigned productionSamples=0,watchdogFlushes=0;
     double p95(unsigned percentile=95){
         if(intervals.empty())return -1;
         std::sort(intervals.begin(),intervals.end());
@@ -89,7 +90,7 @@ class FrameDelivery {
         DeliveryOutputBuffer buffer;
         unsigned state=0,phase=0,retries=0;
         uint64_t source=0,id=0,epoch=0;
-        bool repeat=false,marker=false;
+        bool repeat=false,marker=false,retiringProduction=false;
         Clock::time_point capture{},published{},due{},deadline{};
         int64_t step=0;
     };
@@ -104,19 +105,31 @@ class FrameDelivery {
     Clock::time_point previousPoll{};
     Clock::time_point lastReturn{};
     bool flushRetired=false;
+    Clock::time_point lastFenceFlush{};
+    void flush_native(){fg.ctx->Flush();lastFenceFlush=Clock::now();flushRetired=false;}
     void native_poll(){
         // Batch events from skipped images. No pending image can be reused.
-        if(flushRetired){fg.ctx->Flush();flushRetired=false;}
+        if(flushRetired)flush_native();
         auto tick=Clock::now();
         if(previousPoll!=Clock::time_point{})stats.maxPollGapMs=std::max(stats.maxPollGapMs,ms(tick-previousPoll));
         previousPoll=tick;
-        for(auto& i:nativeImages)if(i.state==3&&i.buffer.poll(fg)){
-            double age=ms(Clock::now()-i.buffer.submitted);stats.maxFenceAgeMs=std::max(stats.maxFenceAgeMs,age);stats.gpuWaitMs+=age;++stats.gpuWaits;i.state=0;
+        bool oldPending=false;
+        for(auto& i:nativeImages)if((i.state==2||i.state==3)&&i.buffer.pending){
+            if(i.buffer.poll(fg)){
+                double age=ms(Clock::now()-i.buffer.submitted);
+                if((i.state==2&&i.retries==0)||i.retiringProduction){stats.productionMs+=age;++stats.productionSamples;}
+                else{stats.maxFenceAgeMs=std::max(stats.maxFenceAgeMs,age);stats.gpuWaitMs+=age;++stats.gpuWaits;}
+                if(i.state==3)i.state=0;
+            }else if(tick-i.buffer.submitted>std::chrono::microseconds(2*nativeRefreshUs))oldPending=true;
         }
+        // A long-lived event can reflect driver submission batching or GPU scheduling.
+        // Bound explicit recovery flushes instead of flushing every polling iteration.
+        if(oldPending&&tick-lastFenceFlush>std::chrono::microseconds(2*nativeRefreshUs)){flush_native();++stats.watchdogFlushes;}
     }
     void native_retire(NativeImage& i){
         // End is issued immediately after the last texture read/write, BEFORE Present.
         // On skipped frames it follows the producer copy already queued on this context.
+        i.retiringProduction=i.state==2&&i.retries==0&&i.buffer.pending;
         if(!i.buffer.pending){i.buffer.submit(fg);flushRetired=true;}i.state=3;
     }
     void native_clear(){
@@ -154,7 +167,7 @@ class FrameDelivery {
             native_retire(i);return;
         }
         if(now<due)return;
-        if(!i.buffer.poll(fg)){
+        if(i.buffer.pending){
             // An unsignaled production/retry fence must never cause a blocking copy.
             // Retire an expired real only if a newer real can replace it.
             if(real&&newer&&now>=i.deadline){++stats.abandoned;native_retire(i);}
@@ -193,7 +206,7 @@ class FrameDelivery {
             native_retire(i);
         }else{
             // A rejected Present need not submit queued copy/retirement work.
-            fg.ctx->Flush();++stats.rejected;
+            flush_native();++stats.rejected;
             if(real){++stats.realRejected;if(++i.retries<3&&now<i.deadline){++stats.retries;i.due=Clock::now()+2ms;}else{++stats.abandoned;native_retire(i);}}
             else {++stats.failedPhases;native_retire(i);}
         }
@@ -407,7 +420,10 @@ public:
     }
     unsigned fit_phases(unsigned count,double periodMs)const{
         if(!native||count<2)return count;
-        auto lead=std::max(0.0,ms(nextSlot-Clock::now()));
+        auto now=Clock::now();
+        auto limit=std::chrono::microseconds(2*nativeRefreshUs);
+        for(auto const& i:nativeImages)if(i.state&&i.buffer.pending&&now-i.buffer.submitted>limit)return 1;
+        auto lead=std::max(0.0,ms(nextSlot-now));
         auto spacing=nativeRefreshUs/1000.0;
         double budget=periodMs+(opt.pacing==2?spacing:opt.pacing==1?spacing*0.5:0.0);
         while(count>1&&lead+(count-1)*spacing>budget)--count;
@@ -497,14 +513,14 @@ public:
                 if(reservation[plane]<0){require(!id,"Missing reserved phase.");continue;}
                 auto& img=nativeImages[reservation[plane]];
                 if(!id){img.state=0;continue;}
-                img.phase=real?0:plane+1;img.source=source;img.id=id;img.epoch=epoch.load();img.repeat=repeat;img.marker=marker;img.retries=0;
+                img.retiringProduction=false;img.phase=real?0:plane+1;img.source=source;img.id=id;img.epoch=epoch.load();img.repeat=repeat;img.marker=marker;img.retries=0;
                 img.capture=capture;img.published=now;img.step=step;
                 img.due=real?tail:anchor+us(step*plane);
                 img.deadline=real?tail+slack:tail;
                 // Fence the production write before handing the image to Present.
                 img.buffer.submit(fg);img.state=2;
             }
-            reservation.fill(-1);fg.ctx->Flush();++stats.pairs;stats.ageMs+=ms(now-capture);return;
+            reservation.fill(-1);flush_native();++stats.pairs;stats.ageMs+=ms(now-capture);return;
         }
         auto& s=slots[i];s.source=source;s.midpoint=midpoint;s.second=second;s.repeat=repeat;s.marker=marker;s.halfUs=half;s.capture=capture;s.published=Clock::now();s.epoch=epoch.load();
         fg.ctx->Flush();check_hresult(s.shared.writer->ReleaseSync(1));s.locked=false;s.state.store(2,std::memory_order_release);

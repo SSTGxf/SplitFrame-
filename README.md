@@ -8,6 +8,7 @@
 - Low-confidence first-third interpolation selects the preceding endpoint instead of jumping forward.
 - Native scaled/sharpened phases write directly to their private output UAV as well. Source downsampling and postprocess use hardware bilinear filtering; numerical results may differ slightly from manual interpolation.
 - Hidden/minimized game capture suppresses new GPU readbacks and discards old staging work before resuming. Shutdown progress is logged and Studio retains a bounded 4.5-second graceful stop before forced termination.
+- Long-lived native GPU events suppress new generated phases while retaining real-frame admission; a bounded submission watchdog attempts recovery. Telemetry separates observed production readiness from retirement and records watchdog flushes.
 - Hardware FPS, latency, stability, waste and visual quality remain unverified; WARP is not evidence of Fermi performance.
 
 ## v0.5.2 — Distinct input pacing

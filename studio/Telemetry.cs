@@ -38,7 +38,7 @@ internal sealed class TelemetrySession
     internal void CaptureLine(string? line)
     {
         if(line==null||line.Length>4096)return;
-        string[] prefixes={"ETW ","PCIE ","ENGINE ERROR ","PIPELINE ","DELIVERY STATUS ","MEMORY FG ","FERMI STAGES ","FG CONTENT ","MODE requested=","FABRIC upload=","PRESENT ","SCHEDULER ","DELIVERY ","FERMI NATIVE:","CAPTURE WARNING:","RESIZE ","OUTPUT ROUTE "};
+        string[] prefixes={"ETW ","PCIE ","ENGINE ERROR ","PIPELINE ","DELIVERY STATUS ","MEMORY FG ","FERMI STAGES ","FG CONTENT ","MODE requested=","FABRIC upload=","PRESENT ","SCHEDULER ","DELIVERY ","FERMI NATIVE:","CAPTURE WARNING:","RESIZE ","OUTPUT ROUTE ","SHUTDOWN "};
         if(!prefixes.Any(p=>line.StartsWith(p,StringComparison.Ordinal)))return;
         // No arbitrary file paths or URI-bearing strings. Output route may include a
         // Windows display device path: redact it rather than exporting device identifiers.
@@ -90,7 +90,7 @@ internal sealed class TelemetrySession
             }
             var ended=DateTimeOffset.UtcNow;
             File.WriteAllText(Path.Combine(tmp,"manifest.json"),JsonSerializer.Serialize(new{
-                schema=1,sessionId=id,version="0.5.2",startedUtc=started,endedUtc=ended,durationSeconds=(ended-started).TotalSeconds,
+                schema=1,sessionId=id,version="0.5.3",startedUtc=started,endedUtc=ended,durationSeconds=(ended-started).TotalSeconds,
                 exitCode,reason,settings,files
             },new JsonSerializerOptions{WriteIndented=true}));
             Directory.Move(tmp,final);return final;
