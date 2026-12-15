@@ -6,6 +6,8 @@
 - Production fences prevent a queued phase from being copied before rendering completes. Retirement fences remain separate; rejected presents explicitly submit their pending copies.
 - Shader bytecode is reused across pipeline reconstruction; only the selected motion estimator is compiled. Capture fingerprints use fixed-size writes and uploaded source timestamps detect discontinuities.
 - Low-confidence first-third interpolation selects the preceding endpoint instead of jumping forward.
+- Native scaled/sharpened phases write directly to their private output UAV as well. Source downsampling and postprocess use hardware bilinear filtering; numerical results may differ slightly from manual interpolation.
+- Hidden/minimized game capture suppresses new GPU readbacks and discards old staging work before resuming. Shutdown progress is logged and Studio retains a bounded 4.5-second graceful stop before forced termination.
 - Hardware FPS, latency, stability, waste and visual quality remain unverified; WARP is not evidence of Fermi performance.
 
 ## v0.5.2 — Distinct input pacing

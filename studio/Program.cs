@@ -810,7 +810,7 @@ internal sealed class Studio : Form
         if(suppress&&targetPid!=0)suppressedPid=targetPid;
         bool wasDiag=diagnostic;int? code=null;string reason=targetLost?"target-closed":"stopped";
         worker=null;targetPid=0;diagnostic=false;
-        try{if(!p.HasExited){if(stopEvent!=null)stopEvent.Set();else p.CloseMainWindow();if(!p.WaitForExit(targetLost?4500:2000)){reason=targetLost?"target-closed-forced-stop":"forced-stop";p.Kill(true);p.WaitForExit(1500);}}if(p.HasExited){p.WaitForExit();code=p.ExitCode;}}catch(Exception e){reason="stop-error";Append("Stop: "+e.Message);}
+        try{if(!p.HasExited){if(stopEvent!=null)stopEvent.Set();else p.CloseMainWindow();if(!p.WaitForExit(4500)){reason=targetLost?"target-closed-forced-stop":"forced-stop";p.Kill(true);p.WaitForExit(1500);}}if(p.HasExited){p.WaitForExit();code=p.ExitCode;}}catch(Exception e){reason="stop-error";Append("Stop: "+e.Message);}
         if(!wasDiag)FinishTelemetry(code,reason);
         p.Dispose();stopEvent?.Dispose();stopEvent=null;Append("Mirage stopped.");RefreshStatus();
     }

@@ -136,7 +136,7 @@ class FrameDelivery {
         if(!visible){native_clear();return;}
         NativeImage* selected=nullptr;
         for(auto& i:nativeImages)if(i.state==2&&(!selected||i.source<selected->source||(i.source==selected->source&&native_order(i.phase)<native_order(selected->phase))))selected=&i;
-        if(!selected){nextSlot={};return;}
+        if(!selected)return;
         auto& i=*selected;bool real=i.phase==0;
         if(i.epoch!=epoch.load()){if(real)++stats.abandoned;else ++stats.stale;native_retire(i);return;}
         bool newer=false;for(auto const& q:nativeImages)if(q.state==2&&q.source>i.source)newer=true;

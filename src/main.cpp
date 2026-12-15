@@ -175,6 +175,13 @@ static com_ptr<ID3D11ComputeShader> shader(Gpu const& g,const char* entry) {
     return cs;
 }
 
+static com_ptr<ID3D11SamplerState> linear_clamp(Gpu const& g){
+    D3D11_SAMPLER_DESC d{};d.Filter=D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    d.AddressU=d.AddressV=d.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
+    d.ComparisonFunc=D3D11_COMPARISON_NEVER;d.MaxAnisotropy=1;d.MaxLOD=D3D11_FLOAT32_MAX;
+    com_ptr<ID3D11SamplerState> sampler;check_hresult(g.dev->CreateSamplerState(&d,sampler.put()));return sampler;
+}
+
 static double budget_usage(Gpu const& g){
     auto dxgi=g.dev.as<IDXGIDevice>();com_ptr<IDXGIAdapter> a;check_hresult(dxgi->GetAdapter(a.put()));
     com_ptr<IDXGIAdapter3> modern;DXGI_QUERY_VIDEO_MEMORY_INFO m{};
@@ -297,6 +304,11 @@ struct Pipeline {
         check_hresult(f.dev->CreateBuffer(&d,nullptr,constants.put()));
     }
     UINT quality=0,block=16;bool fastKernel=true,blendFallback=false,refine=false,occlusion=false,cacheKernel=false;
+    void warm_estimator(bool enhanced=false){
+        bool fast=fastKernel&&quality==0&&block==32&&!enhanced;
+        if(cacheKernel&&fast){if(!estimateCache)estimateCache=shader(fg,"EstimateCache");}
+        else{auto& kernel=fast?estimateFast:estimate;if(!kernel)kernel=shader(fg,fast?"EstimateFast":"Estimate");}
+    }
     void upload_cpu(const uint8_t* bytes,int slot,UINT pitch=0) {
         if(!pitch)pitch=w*4;
         if(dynamicUpload){
@@ -399,6 +411,7 @@ class ReadbackRing {
     com_ptr<ID3D11ShaderResourceView> scaleView;
     com_ptr<ID3D11UnorderedAccessView> scaleWrite;
     com_ptr<ID3D11ComputeShader> scaleShader;
+    com_ptr<ID3D11SamplerState> scaleSampler;
     com_ptr<ID3D11Buffer> scaleConstants;
     std::vector<std::vector<uint8_t>> recycled;
     struct Entry {com_ptr<ID3D11Texture2D> texture;com_ptr<ID3D11Query> fence;Clock::time_point at,sourceAt;double submitMs=0;};
@@ -419,7 +432,7 @@ public:
         if(scaled){
             scaleIn=texture(g,iw,ih,DXGI_FORMAT_B8G8R8A8_UNORM,D3D11_BIND_SHADER_RESOURCE);
             scaleOut=texture(g,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_UNORDERED_ACCESS);
-            scaleView=srv(g,scaleIn.get());scaleWrite=uav(g,scaleOut.get());scaleShader=shader(g,"Downsample");
+            scaleView=srv(g,scaleIn.get());scaleWrite=uav(g,scaleOut.get());scaleShader=shader(g,"Downsample");scaleSampler=linear_clamp(g);
             D3D11_BUFFER_DESC bd{};bd.ByteWidth=32;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
             check_hresult(g.dev->CreateBuffer(&bd,nullptr,scaleConstants.put()));
             UINT data[8]{w,h,0,0,0,0,0,0};g.ctx->UpdateSubresource(scaleConstants.get(),0,nullptr,data,0,0);
@@ -440,6 +453,7 @@ public:
             if(!direct)g.ctx->CopySubresourceRegion(scaleIn.get(),0,0,0,0,input,0,&box);
             ID3D11ShaderResourceView* view=direct?direct.get():scaleView.get();ID3D11UnorderedAccessView* out=scaleWrite.get();
             ID3D11Buffer* cb=scaleConstants.get();g.ctx->CSSetConstantBuffers(0,1,&cb);
+            auto sampler=scaleSampler.get();g.ctx->CSSetSamplers(0,1,&sampler);
             g.ctx->CSSetShaderResources(3,1,&view);g.ctx->CSSetUnorderedAccessViews(2,1,&out,nullptr);
             g.ctx->CSSetShader(scaleShader.get(),nullptr,0);g.ctx->Dispatch((w+15)/16,(h+7)/8,1);
             view=nullptr;out=nullptr;g.ctx->CSSetShaderResources(3,1,&view);g.ctx->CSSetUnorderedAccessViews(2,1,&out,nullptr);
@@ -809,7 +823,7 @@ class CaptureProducer {
     std::deque<Captured> ready;
     std::exception_ptr failure;
     std::atomic_uint skipped{0},dupes{0},arrivals{0},uniqueReady{0},ringFull{0},ringSuperseded{0},pendingLimit{3};
-    std::atomic_bool finished{false};
+    std::atomic_bool finished{false},suspended{false};
     std::atomic<double> sourceCadence{0};
     std::atomic_uint timestampSamples{0};
     std::jthread thread;
@@ -851,9 +865,19 @@ class CaptureProducer {
             };
             auto resetPressure=[&](){admission=ReadbackAdmission{};pendingLimit=3;ring->set_pending_limit(3);};
             auto lastArrival=Clock::now();
-            bool restarted=false;
+            bool restarted=false,wasSuspended=false;
             while(!stop.stop_requested()&&IsWindow(hwnd)){
-                if(IsIconic(hwnd)){lastArrival=Clock::now();std::this_thread::sleep_for(30ms);continue;}
+                if(suspended.load()||IsIconic(hwnd)){
+                    if(!wasSuspended){std::lock_guard lock(mutex);ready.clear();wasSuspended=true;}
+                    // Drain the frame pool but do not submit source GPU work while hidden.
+                    for(int i=0;i<4;++i){auto stale=pool.TryGetNextFrame();if(!stale)break;stale.Close();}
+                    lastArrival=Clock::now();std::this_thread::sleep_for(15ms);continue;
+                }
+                if(wasSuspended){
+                    ring=std::make_unique<ReadbackRing>(source,UINT(size.Width),UINT(size.Height),limit);
+                    prior.clear();priorSourceTicks=0;priorArrival={};sourceCadence=0;
+                    resetPressure();next=Clock::now();wasSuspended=false;restarted=false;lastArrival=next;
+                }
                 if(!restarted&&Clock::now()-lastArrival>4s){
                     std::cout<<"CAPTURE WARNING: stalled source, restarting capture once. Use borderless or windowed mode."<<std::endl;
                     restarted=true;session.Close();pool.Close();
@@ -931,6 +955,7 @@ public:
     }
     void recycle(std::vector<uint8_t>&& pixels){std::lock_guard lock(mutex);if(returned.size()<4)returned.push_back(std::move(pixels));}
     void set_height(int height){requestedHeight.store(height);}
+    void set_suspended(bool value){suspended.store(value);}
     double cadence_ms()const{return sourceCadence.load();}
     unsigned get_timestamp_samples(){return timestampSamples.exchange(0);}
     unsigned get_skipped(){return skipped.exchange(0);}
@@ -982,26 +1007,27 @@ static std::pair<UINT,UINT> output_size(UINT w,UINT h,int requested,UINT planes)
     return {ow,oh};
 }
 struct PostProcessor{
-    Gpu const& g;com_ptr<ID3D11ComputeShader> kernel;com_ptr<ID3D11Buffer> constants;
+    Gpu const& g;com_ptr<ID3D11ComputeShader> kernel;com_ptr<ID3D11Buffer> constants;com_ptr<ID3D11SamplerState> sampler;
     com_ptr<ID3D11Texture2D> image;com_ptr<ID3D11UnorderedAccessView> write;
     UINT w=0,h=0;
     explicit PostProcessor(Gpu const& gpu):g(gpu){}
-    ID3D11Texture2D* apply(ID3D11Texture2D* input,UINT ow,UINT oh,bool sharpen){
+    ID3D11Texture2D* apply(ID3D11Texture2D* input,UINT ow,UINT oh,bool sharpen,ID3D11Texture2D* target=nullptr,ID3D11UnorderedAccessView* targetWrite=nullptr){
         D3D11_TEXTURE2D_DESC desc{};input->GetDesc(&desc);
-        if(!sharpen&&desc.Width==ow&&desc.Height==oh)return input;
+        if(!sharpen&&desc.Width==ow&&desc.Height==oh&&!target)return input;
         if(!kernel){
-            kernel=shader(g,"PostProcess");D3D11_BUFFER_DESC bd{};bd.ByteWidth=32;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+            kernel=shader(g,"PostProcess");sampler=linear_clamp(g);D3D11_BUFFER_DESC bd{};bd.ByteWidth=32;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
             check_hresult(g.dev->CreateBuffer(&bd,nullptr,constants.put()));
         }
-        if(!image||w!=ow||h!=oh){
+        if(!target&&(!image||w!=ow||h!=oh)){
             budget_guard(g,UINT64(ow)*oh*4);image=texture(g,ow,oh,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_UNORDERED_ACCESS);write=uav(g,image.get());w=ow;h=oh;
         }
         auto view=srv(g,input);UINT config[8]{ow,oh,sharpen?1u:0u,0,0,0,0,0};g.ctx->UpdateSubresource(constants.get(),0,nullptr,config,0,0);
-        auto cb=constants.get();auto in=view.get();auto out=write.get();
+        auto cb=constants.get();auto in=view.get();auto out=target?targetWrite:write.get();
+        require(out!=nullptr,"Missing postprocess output UAV.");auto filter=sampler.get();g.ctx->CSSetSamplers(0,1,&filter);
         g.ctx->CSSetConstantBuffers(0,1,&cb);g.ctx->CSSetShaderResources(4,1,&in);g.ctx->CSSetUnorderedAccessViews(3,1,&out,nullptr);
         g.ctx->CSSetShader(kernel.get(),nullptr,0);g.ctx->Dispatch((ow+15)/16,(oh+7)/8,1);
         in=nullptr;out=nullptr;g.ctx->CSSetShaderResources(4,1,&in);g.ctx->CSSetUnorderedAccessViews(3,1,&out,nullptr);g.ctx->CSSetShader(nullptr,nullptr,0);
-        return image.get();
+        return target?target:image.get();
     }
 };
 #include "delivery.h"
@@ -1041,7 +1067,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     PostProcessor post(fg);AdaptiveWork work;unsigned historyCount=0;
     auto p=std::make_unique<Pipeline>(source,fg,w,h,false,opt.dynamicLiveUpload&&!opt.legacyUpload);
     std::cout<<"FABRIC upload="<<(p->dynamicUpload?"write-discard-to-default":"update-subresource-default")<<std::endl;
-    p->quality=static_cast<UINT>(opt.quality);p->block=opt.quality==0?32u:16u;p->blendFallback=opt.blendFallback;
+    p->quality=static_cast<UINT>(opt.quality);p->block=opt.quality==0?32u:16u;p->blendFallback=opt.blendFallback;p->cacheKernel=opt.fermiCache;
+    if(opt.multiplier!=1){p->warm_estimator();if(opt.enhance)p->warm_estimator(true);}
     HWND dest=preview(opt,a,src,UINT(size.Width),UINT(size.Height));
     report_output_route(dest,a);auto outputMonitor=MonitorFromWindow(dest,MONITOR_DEFAULTTONEAREST);
     Hud hud(opt.hud,opt.hudScale,opt.hudOpacity,opt.hudCorner,srcAdapter.desc.Description,a.desc.Description,pci_link(srcAdapter.desc,false,"source"),pci_link(a.desc,false,"fg"));
@@ -1236,19 +1263,19 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         }
         if(!opt.overlay&&IsIconic(src)){
             if(!minimized){
-                minimized=true;if(delivery)delivery->set_visible(false);
+                minimized=true;producer.set_suspended(true);if(delivery)delivery->set_visible(false);
                 schedule.clear();latestCpu.reset();first=true;historyCount=0;prior.clear();priorPixels.clear();
                 std::cout<<"CAPTURE WARNING: game minimized. Restore its window to resume."<<std::endl;
             }
             lastReal=now;std::this_thread::sleep_for(30ms);continue;
         }
-        if(minimized){minimized=false;if(delivery)delivery->set_visible(true);}
+        if(minimized){minimized=false;producer.set_suspended(false);if(delivery)delivery->set_visible(true);}
         if(opt.overlay){
             HWND foreground=GetForegroundWindow();
             bool focused=foreground==src||(foreground&&GetAncestor(foreground,GA_ROOTOWNER)==src);
             if(!focused||IsIconic(src)){
                 if(!hiddenForFocus){
-                    hiddenForFocus=true;if(delivery)delivery->set_visible(false);
+                    hiddenForFocus=true;producer.set_suspended(true);if(delivery)delivery->set_visible(false);
                     std::cout<<"WAITING FOR GAME FOCUS: focus the game window to resume Mirage."<<std::endl;
                     if(schedule.pending){schedule.clear();++realAbandoned;}
                     if(latestCpu){producer.recycle(std::move(latestCpu->pixels));latestCpu.reset();}
@@ -1258,7 +1285,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 }
                 std::this_thread::sleep_for(15ms);lastReal=now;continue;
             }
-            if(hiddenForFocus){hiddenForFocus=false;if(delivery)delivery->set_visible(true);std::cout<<"GAME FOCUSED: Mirage resumed."<<std::endl;}
+            if(hiddenForFocus){hiddenForFocus=false;producer.set_suspended(false);if(delivery)delivery->set_visible(true);std::cout<<"GAME FOCUSED: Mirage resumed."<<std::endl;}
             if(now-trackAt>=100ms||!IsWindowVisible(dest)){
                 RECT r{};GetWindowRect(src,&r);
                 if(!EqualRect(&r,&lastOverlay)||!IsWindowVisible(dest))SetWindowPos(dest,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_SHOWWINDOW);
@@ -1403,6 +1430,11 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 return delivery&&w==ow&&h==oh&&!extra?delivery->direct_target(plane):nullptr;
             };
             auto firstTarget=eligible?direct(0):nullptr;
+            auto finishPhase=[&](UINT plane){
+                auto target=delivery->direct_target(plane);
+                if(target)post.apply(p->result.get(),ow,oh,extra,target->image.get(),target->write.get());
+                else delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),plane);
+            };
             int previous=(next+2)%3,older=historyCount>=2&&!cut?(next+1)%3:-1;
             if(eligible&&midpointCapacity){
                 midpointId=delivery?delivery->allocate_id():presentId+1;
@@ -1427,14 +1459,14 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 if(!sampleLater)sampleMidpoint(midpointId,firstTarget?firstTarget->image.get():p->result.get());
                 midpointStart=Clock::now();
                 if(delivery){
-                    if(!firstTarget)delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),0);midpointAccepted=true;
+                    if(!firstTarget)finishPhase(0);midpointAccepted=true;
                     if(mode==3){
                         secondId=delivery->allocate_id();++fgAttempts;auto secondStart=Clock::now();
                         auto secondTarget=direct(1);
                         gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,2,true,older,secondTarget?secondTarget->write.get():nullptr);gpuTimer.stop();trackCompletion();
                         midpointCpuMs+=ms(Clock::now()-secondStart);
                         if(sampleLater)sampleMidpoint(secondId,secondTarget?secondTarget->image.get():p->result.get());
-                        if(!secondTarget)delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),1);
+                        if(!secondTarget)finishPhase(1);
                     }
                 }
                 else if(present(true)){++generated;midpointAccepted=true;if(!reportedFirstMidpoint){reportedFirstMidpoint=true;std::cout<<"FG: first midpoint accepted (not proof of display)."<<std::endl;}}else ++fgPresentDrops;
@@ -1452,7 +1484,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 auto realTarget=direct(delivery->planes()-1);
                 auto realStart=Clock::now();p->generate(next,next,false,marker?(repeat?3u:1u):0u,0,false,-1,realTarget?realTarget->write.get():nullptr);
                 realCpuMs+=ms(Clock::now()-realStart);++realDispatches;
-                if(!realTarget)delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),delivery->planes()-1);
+                if(!realTarget)finishPhase(delivery->planes()-1);
                 auto publishStart=Clock::now();
                 delivery->publish(deliverySlot,sourceId,midpointId,secondId,repeat,marker,halfUs,frame->sourceAt);
                 deliveryPublishMs+=ms(Clock::now()-publishStart);++deliveryPublished;
@@ -1552,8 +1584,11 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         }
     }
     bool targetGone=!IsWindow(src)&&!stop.stopped();
-    producer.request_stop();
+    producer.request_stop();std::cout<<"SHUTDOWN source stop requested"<<std::endl;
     if(delivery){delivery->shutdown();delivery->check_failure();}
+    std::cout<<"SHUTDOWN delivery stopped; draining capture worker"<<std::endl;
+    while(!producer.done()){pump();std::this_thread::sleep_for(1ms);}
+    std::cout<<"SHUTDOWN capture worker stopped"<<std::endl;
     if(IsWindow(dest))DestroyWindow(dest);return targetGone?42:0;
 }
 static int post_test(Gpu const& g){
@@ -1564,8 +1599,9 @@ static int post_test(Gpu const& g){
     for(size_t i=0;i<bytes.size();i+=4){bytes[i]=31;bytes[i+1]=123;bytes[i+2]=217;bytes[i+3]=255;}
     g.ctx->UpdateSubresource(input.get(),0,nullptr,bytes.data(),w*4,0);
     PostProcessor post(g);
+    auto target=texture(g,ow,oh,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_UNORDERED_ACCESS);auto targetWrite=uav(g,target.get());
     for(bool sharpen:{false,true}){
-        g.ctx->CopyResource(read.get(),post.apply(input.get(),ow,oh,sharpen));
+        g.ctx->CopyResource(read.get(),post.apply(input.get(),ow,oh,sharpen,sharpen?target.get():nullptr,sharpen?targetWrite.get():nullptr));
         D3D11_MAPPED_SUBRESOURCE map{};check_hresult(g.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&map));bool ok=true;
         for(UINT y=0;y<oh;++y)for(UINT x=0;x<ow;++x){auto v=static_cast<const uint8_t*>(map.pData)+size_t(y)*map.RowPitch+x*4;
             if(v[0]!=31||v[1]!=123||v[2]!=217||v[3]!=255)ok=false;}
@@ -1589,6 +1625,7 @@ static int scale_test(Gpu const& g){
     std::cout<<"GPU downscale 1280x720 -> 960x540 BGRA passed (direct SRV and copy fallback)\n";return 0;
 }
 static double benchmark_score(Gpu const& s,Gpu const& f,Options const& o){
+    auto setupStart=Clock::now();
     UINT w=static_cast<UINT>(o.benchWidth),h=static_cast<UINT>(o.benchHeight);
     Pipeline p(s,f,w,h);p.cacheKernel=o.fermiCache;p.quality=static_cast<UINT>(o.quality);p.block=o.quality==0?32u:16u;
     auto src=texture(s,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,0);
@@ -1600,6 +1637,8 @@ static double benchmark_score(Gpu const& s,Gpu const& f,Options const& o){
     // A moving pattern exercises the motion search rather than measuring only the stationary fast path.
     for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x){size_t k=(size_t(y)*w+x)*4;pixels[k]=pixels[k+1]=pixels[k+2]=pattern(int(x)-8,int(y));}
     s.ctx->UpdateSubresource(shifted.get(),0,nullptr,pixels.data(),w*4,0);
+    p.warm_estimator();
+    std::cout<<"BENCH_SETUP_MS "<<ms(Clock::now()-setupStart)<<std::endl;
     constexpr int n=12;double upload=0,compute=0;
     for(int i=0;i<n;++i){
         upload+=p.upload(shifted.get(),1);

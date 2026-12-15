@@ -184,20 +184,14 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
 }
 
 // Source GPU downsampling, before PCIe readback. Store BGRA bytes in an RGBA UAV.
+SamplerState linearClamp : register(s0);
 Texture2D<float4> scaleInput : register(t3);
 RWTexture2D<float4> scaleOutput : register(u2);
 [numthreads(16,8,1)]
 void Downsample(uint3 id:SV_DispatchThreadID){
     if(id.x>=width||id.y>=height)return;
-    uint iw,ih;scaleInput.GetDimensions(iw,ih);
-    float2 p=(float2(id.xy)+0.5)*float2(iw,ih)/float2(width,height)-0.5;
-    int2 q=int2(floor(p));float2 t=frac(p);
-    int2 hi=int2(iw,ih)-1;
-    float4 a=scaleInput.Load(int3(clamp(q,int2(0,0),hi),0));
-    float4 b=scaleInput.Load(int3(clamp(q+int2(1,0),int2(0,0),hi),0));
-    float4 c=scaleInput.Load(int3(clamp(q+int2(0,1),int2(0,0),hi),0));
-    float4 d=scaleInput.Load(int3(clamp(q+int2(1,1),int2(0,0),hi),0));
-    float4 v=lerp(lerp(a,b,t.x),lerp(c,d,t.x),t.y);
+    float2 uv=(float2(id.xy)+0.5)/float2(width,height);
+    float4 v=scaleInput.SampleLevel(linearClamp,uv,0);
     scaleOutput[id.xy]=float4(v.bgr,1);
 }
 
@@ -205,12 +199,7 @@ void Downsample(uint3 id:SV_DispatchThreadID){
 Texture2D<float4> postInput : register(t4);
 RWTexture2D<float4> postOutput : register(u3);
 float3 postSample(float2 p,int2 hi){
-    int2 q=int2(floor(p));float2 t=frac(p);
-    float3 a=postInput.Load(int3(clamp(q,int2(0,0),hi),0)).rgb;
-    float3 b=postInput.Load(int3(clamp(q+int2(1,0),int2(0,0),hi),0)).rgb;
-    float3 c=postInput.Load(int3(clamp(q+int2(0,1),int2(0,0),hi),0)).rgb;
-    float3 d=postInput.Load(int3(clamp(q+int2(1,1),int2(0,0),hi),0)).rgb;
-    return lerp(lerp(a,b,t.x),lerp(c,d,t.x),t.y);
+    return postInput.SampleLevel(linearClamp,(p+0.5)/float2(hi+1),0).rgb;
 }
 [numthreads(16,8,1)]
 void PostProcess(uint3 id:SV_DispatchThreadID){
