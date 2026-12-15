@@ -16,5 +16,7 @@ for(const p of ['Games','Frame Generation','Hardware','Settings','Dashboard']){
   vm.runInContext('go('+JSON.stringify(p)+')',sandbox);assert(el('content').innerHTML.includes(p));
 }
 vm.runInContext("change('transferHeight','540');send('start')",sandbox);assert.strictEqual(sent.at(-2).value,'540');assert.strictEqual(sent.at(-1).action,'start');
-listener({data:{type:'state',force:true,state:{...state,running:false,metric:[],captureHistory:[],presentHistory:[]}}});assert(!el('content').innerHTML.includes('48.0'));
-console.log('Studio HTML: five pages, bridge actions, escaped data, and stopped telemetry passed.');
+listener({data:{type:'state',force:true,state:{...state,running:false,telemetryFrozen:true,lastSessionGame:'Azimuth <test>',lastSampleAt:'12:34:56',activeSourceIndex:0,activeFgIndex:1}}});
+assert(el('content').innerHTML.includes('48.0'));assert(el('content').innerHTML.includes('STOPPED · LAST SESSION'));assert(el('content').innerHTML.includes('Not live'));assert(el('content').innerHTML.includes('12:34:56'));assert(el('content').innerHTML.includes('Source-ready 24.0'));
+listener({data:{type:'state',force:true,state:{...state,running:true,telemetryFrozen:false,metric:[],captureHistory:[],presentHistory:[]}}});assert(!el('content').innerHTML.includes('48.0'));
+console.log('Studio HTML: five pages, bridge actions, escaped data, and retained stopped telemetry / new-session reset passed.');

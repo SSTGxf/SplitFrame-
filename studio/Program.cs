@@ -92,11 +92,12 @@ internal sealed class Studio : Form
     bool diagnostic=false, busy=false, loading=false, closing=false;
     string current="Dashboard",hardware="",lastMetric="No telemetry yet";
     Profile? manualProfile;
+    DateTimeOffset? lastMetricAt;
     Profile? Selected=>prefs.Selected>=0&&prefs.Selected<prefs.Games.Count?prefs.Games[prefs.Selected]:null;
 
     public Studio(bool startTray)
     {
-        Text="SplitFrame Studio • Mirage v0.3.2";
+        Text="SplitFrame Studio • Mirage v0.3.3";
         Size=new Size(1180,790); MinimumSize=new Size(900,650); StartPosition=FormStartPosition.CenterScreen;
         BackColor=Bg;ForeColor=TextColor;Font=new Font("Segoe UI",10);
         Directory.CreateDirectory(root);LoadPrefs();
@@ -232,7 +233,7 @@ internal sealed class Studio : Form
         int si=FindAdapter(p.Source,"vendor=0x1002"),fi=FindAdapter(p.FG,"vendor=0x10de");
         int Index(int n)=>n>=0&&n<adapters.Count?adapters[n].Index:-1;
         double[] metrics=Array.Empty<double>();
-        if(worker!=null&&!diagnostic){
+        if(lastMetricAt.HasValue){
             var parts=lastMetric.Split(',');if(parts.Length==26&&parts.All(x=>double.TryParse(x,NumberStyles.Float,CultureInfo.InvariantCulture,out _)))
                 metrics=parts.Select(x=>double.Parse(x,CultureInfo.InvariantCulture)).ToArray();
         }
@@ -240,6 +241,8 @@ internal sealed class Studio : Form
             games=prefs.Games,selected=prefs.Selected,adapters=adapters.Select(a=>new{a.Index,a.Label,a.Identity,outputs=outputs.GetValueOrDefault(a.Index)??new List<string>()}),
             windows,metric=metrics,captureHistory=captureHistory.ToArray(),presentHistory=presentHistory.ToArray(),hardware,log=log.Text,
             running=worker!=null,diagnostic,activeGame=worker!=null&&!diagnostic?manualProfile?.Name:null,
+            lastSessionGame=manualProfile?.Name,lastSessionQuality=manualProfile?.Quality,lastSampleAt=lastMetricAt?.ToLocalTime().ToString("HH:mm:ss"),
+            telemetryFrozen=metrics.Length>0&&(worker==null||diagnostic),
             auto=prefs.Auto,startup=prefs.StartWithWindows,minimize=prefs.MinimizeToTray,
             sourceIndex=Index(si),fgIndex=Index(fi),activeSourceIndex,activeFgIndex
         }};
@@ -571,7 +574,7 @@ internal sealed class Studio : Form
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
         if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
-        targetPid=w.Pid;manualProfile=new Profile{Name=p.Name};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";
+        targetPid=w.Pid;manualProfile=new Profile{Name=p.Name,Quality=p.Quality};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";lastMetricAt=null;UpdateMetrics(null);
         csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height,wgc_arrivals_fps,source_ready_fps");
         try{
             string eventName=@"Local\SplitFrame.Stop."+Guid.NewGuid().ToString("N");
@@ -609,7 +612,7 @@ internal sealed class Studio : Form
     void Dispatch(Process p,string? line)
     {
         if(line is null||closing||!IsHandleCreated)return;
-        try{BeginInvoke(new Action(()=>{if(worker!=p)return;if(line.StartsWith("METRIC ")){lastMetric=line[7..];csv.Add(DateTime.UtcNow.ToString("O")+","+lastMetric);if(csv.Count>36001)csv.RemoveAt(1);UpdateMetrics(lastMetric);}else if(line.StartsWith("BENCH ")){Append("Benchmark (width,height,transfer ms,compute+readback ms,payload MB/s): "+line[6..]);}else Append(line);}));}catch(InvalidOperationException){}
+        try{BeginInvoke(new Action(()=>{if(worker!=p)return;if(line.StartsWith("METRIC ")&&!diagnostic){var sample=line[7..];var fields=sample.Split(',');if(fields.Length!=26||fields.Any(x=>!double.TryParse(x,NumberStyles.Float,CultureInfo.InvariantCulture,out double n)||!double.IsFinite(n)))return;lastMetric=sample;lastMetricAt=DateTimeOffset.UtcNow;csv.Add(lastMetricAt.Value.ToString("O")+","+lastMetric);if(csv.Count>36001)csv.RemoveAt(1);UpdateMetrics(lastMetric);}else if(line.StartsWith("BENCH ")){Append("Benchmark (width,height,transfer ms,compute+readback ms,payload MB/s): "+line[6..]);}else Append(line);}));}catch(InvalidOperationException){}
     }
     void Ended(Process p)
     {
@@ -646,7 +649,10 @@ internal sealed class Studio : Form
         status.ForeColor=worker==null?Muted:Green;
         if(startButton!=null)startButton.Text=worker==null?"Start frame generation":"Stop Mirage";
         activeGame.Text=worker==null?"No active capture":diagnostic?"Running GPU diagnostics":manualProfile?.Name??"Active capture";
-        if(worker==null){activeSourceIndex=activeFgIndex=-1;lastMetric="No active capture";captureHistory.Clear();presentHistory.Clear();UpdateMetrics(null);}
+        if(worker==null||diagnostic){
+            if(lastMetricAt.HasValue){activeGame.Text=(diagnostic?"Diagnostic running • ":"Stopped • ")+(manualProfile?.Name??"Last session")+" • Last sample "+lastMetricAt.Value.ToLocalTime().ToString("HH:mm:ss");}
+            UpdateMetrics(null);
+        }
         PushWeb(true);
     }
     void Append(string msg)
