@@ -3,6 +3,8 @@
 struct DeliveryStats {
     unsigned accepted=0,midpoints=0,real=0,rejected=0,attempts=0,abandoned=0,realRejected=0,retries=0,stale=0,pairs=0,gpuWaits=0,capacitySkips=0,midRetries=0,bufferStalls=0;
     double presentMs=0,copyMs=0,ageMs=0,gpuWaitMs=0,bufferStallMs=0;
+    unsigned firstGenerated=0,secondGenerated=0,mutexMisses=0,producerMutexMisses=0;
+    double mutexMs=0,producerMutexMs=0;
     bool blocking=false;
 };
 struct SharedPair {
@@ -69,6 +71,92 @@ class FrameDelivery {
         Clock::time_point capture{},published{};
     };
     Gpu const& fg;Gpu output;Options opt;
+    // Native mode: one immediate context, individual texture lifetimes, no keyed mutex.
+    // 0 free, 1 reserved, 2 queued for presentation, 3 GPU copy completion pending.
+    struct NativeImage{
+        DeliveryOutputBuffer buffer;
+        unsigned state=0,phase=0,retries=0;
+        uint64_t source=0,id=0,epoch=0;
+        bool repeat=false,marker=false;
+        Clock::time_point capture{},published{},due{},deadline{};
+        int64_t step=0;
+    };
+    std::array<NativeImage,9> nativeImages;
+    std::array<int,3> reservation{-1,-1,-1};
+    bool native=false,nativeBlocking=false;
+    Clock::time_point nativeLastAccepted=Clock::now()-1s,nativeMonitorCheck{},nativeBlockedAt{};
+    int64_t nativeRefreshUs=16667;
+    std::ofstream nativeTrace;
+    unsigned nativeCount()const{unsigned n=0;for(auto const& i:nativeImages)if(i.state)++n;return n;}
+    void native_poll(){
+        for(auto& i:nativeImages)if(i.state==3&&i.buffer.poll(fg)){
+            stats.gpuWaitMs+=ms(Clock::now()-i.buffer.submitted);++stats.gpuWaits;i.state=0;
+        }
+    }
+    void native_retire(NativeImage& i){
+        // End is issued immediately after the last texture read/write, BEFORE Present.
+        // On skipped frames it follows the producer copy already queued on this context.
+        if(!i.buffer.pending){i.buffer.submit(fg);fg.ctx->Flush();}i.state=3;
+    }
+    void native_clear(){
+        for(auto& i:nativeImages)if(i.state==2){if(i.phase)++stats.stale;else ++stats.abandoned;native_retire(i);}
+    }
+    void native_tick(){
+        native_poll();auto now=Clock::now();
+        if(now>=nativeMonitorCheck){
+            DXGI_SWAP_CHAIN_DESC desc{};if(SUCCEEDED(swap->GetDesc(&desc))){
+                MONITORINFOEXW info{};info.cbSize=sizeof(info);DEVMODEW mode{};mode.dmSize=sizeof(mode);
+                if(GetMonitorInfoW(MonitorFromWindow(desc.OutputWindow,MONITOR_DEFAULTTONEAREST),reinterpret_cast<MONITORINFO*>(&info))&&EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&mode)&&mode.dmDisplayFrequency>1){
+                    refreshHz=mode.dmDisplayFrequency;nativeRefreshUs=1000000/mode.dmDisplayFrequency;
+                }
+            }
+            nativeMonitorCheck=now+1s;
+        }
+        if(!visible){native_clear();return;}
+        NativeImage* selected=nullptr;
+        for(auto& i:nativeImages)if(i.state==2&&(!selected||i.source<selected->source||(i.source==selected->source&&native_order(i.phase)<native_order(selected->phase))))selected=&i;
+        if(!selected)return;
+        auto& i=*selected;bool real=i.phase==0;
+        if(i.epoch!=epoch.load()){if(real)++stats.abandoned;else ++stats.stale;native_retire(i);return;}
+        bool newer=false;for(auto const& q:nativeImages)if(q.state==2&&q.source>i.source)newer=true;
+        bool sync=opt.vsync&&!opt.fastLegacy;
+        auto spacing=std::chrono::microseconds(sync?nativeRefreshUs:1000);
+        auto due=std::max(i.due,nativeLastAccepted+spacing);
+        if(!real&&newer&&now>i.deadline){++stats.stale;native_retire(i);return;}
+        if(now<due||!i.buffer.poll(fg))return;
+        bool ready=!capacity||WaitForSingleObject(capacity,0)==WAIT_OBJECT_0;
+        if(!ready&&now<i.deadline)return;
+        if(!ready&&!real){++stats.capacitySkips;native_retire(i);return;}
+        if(i.buffer.w!=swapW||i.buffer.h!=swapH){
+            fg.ctx->ClearState();check_hresult(swap->ResizeBuffers(0,i.buffer.w,i.buffer.h,DXGI_FORMAT_UNKNOWN,flags));swapW=i.buffer.w;swapH=i.buffer.h;
+        }
+        auto copyStart=Clock::now();
+        {com_ptr<ID3D11Texture2D> back;check_hresult(swap->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()));fg.ctx->CopyResource(back.get(),i.buffer.image.get());}
+        // The event tracks the texture copy, not the entire packet or a subsequent Present.
+        // Real retries re-copy the image and keep it queued until accepted/abandoned.
+        i.buffer.submit(fg);fg.ctx->Flush();
+        stats.copyMs+=ms(Clock::now()-copyStart);
+        auto before=Clock::now();auto qb=qpc();++stats.attempts;
+        presentStarted=monotonic_us();
+        auto hr=swap->Present(sync?1u:0u,nativeBlocking?0:DXGI_PRESENT_DO_NOT_WAIT);
+        presentStarted=0;auto qe=qpc();stats.presentMs+=ms(Clock::now()-before);
+        auto id=i.retries?allocate_id():i.id;
+        if(nativeTrace.is_open()&&id<=1000000){nativeTrace<<GetCurrentProcessId()<<','<<id<<','<<i.source<<','<<(real?(i.repeat?"repeat":"real"):"midpoint")<<','<<qb<<','<<qe<<','<<(hr==S_OK?1:0)<<','<<static_cast<long>(hr)<<','<<(i.marker?1:0)<<'\n';}
+        if(!nativeBlocking&&(hr==DXGI_ERROR_INVALID_CALL||hr==DXGI_ERROR_UNSUPPORTED||hr==E_INVALIDARG)){nativeBlocking=true;std::cout<<"FERMI NATIVE: driver requires blocking Present."<<std::endl;}
+        else if(FAILED(hr)&&hr!=DXGI_ERROR_WAS_STILL_DRAWING)check_hresult(hr);
+        if(hr==S_OK){
+            nativeLastAccepted=Clock::now();++stats.accepted;
+            if(real)++stats.real;else{++stats.midpoints;if(i.phase==1)++stats.firstGenerated;else ++stats.secondGenerated;}
+            for(auto& q:nativeImages)if(q.state==2&&q.source==i.source&&native_order(q.phase)>native_order(i.phase))
+                q.due=std::max(q.due,nativeLastAccepted+std::chrono::microseconds(i.step));
+            native_retire(i);
+        }else{
+            ++stats.rejected;
+            if(real){++stats.realRejected;if(++i.retries<3&&now<i.deadline){++stats.retries;i.due=Clock::now()+2ms;}else{++stats.abandoned;native_retire(i);}}
+            else native_retire(i);
+        }
+        stats.blocking=nativeBlocking;
+    }
     std::array<Slot,2> slots;
     struct Packet{
         bool active=false,repeat=false,marker=false;
@@ -100,6 +188,7 @@ class FrameDelivery {
         stats.accepted+=x.accepted;stats.midpoints+=x.midpoints;stats.real+=x.real;stats.rejected+=x.rejected;
         stats.attempts+=x.attempts;stats.abandoned+=x.abandoned;stats.realRejected+=x.realRejected;stats.retries+=x.retries;
         stats.stale+=x.stale;stats.pairs+=x.pairs;stats.gpuWaits+=x.gpuWaits;
+        stats.firstGenerated+=x.firstGenerated;stats.secondGenerated+=x.secondGenerated;stats.mutexMisses+=x.mutexMisses;stats.mutexMs+=x.mutexMs;
         stats.capacitySkips+=x.capacitySkips;stats.midRetries+=x.midRetries;stats.bufferStalls+=x.bufferStalls;stats.bufferStallMs+=x.bufferStallMs;
         stats.presentMs+=x.presentMs;stats.copyMs+=x.copyMs;stats.ageMs+=x.ageMs;stats.gpuWaitMs+=x.gpuWaitMs;stats.blocking=x.blocking;
     }
@@ -146,7 +235,10 @@ class FrameDelivery {
                 }
                 if(freeBuffer>=0&&selected>=0&&!frameDue){
                     auto& slot=slots[selected];
-                    if(acquire_pair(slot.shared.reader.get(),1)){
+                    auto mutexStart=Clock::now();
+                    bool acquired=acquire_pair(slot.shared.reader.get(),1);stat.mutexMs+=ms(Clock::now()-mutexStart);
+                    if(!acquired)++stat.mutexMisses;
+                    if(acquired){
                         slot.state.store(3,std::memory_order_release);
                         auto& packet=packets[freeBuffer];auto& b=outputBuffers[freeBuffer];packet=Packet{};
                         packet.source=slot.source;packet.epoch=slot.epoch;packet.w=slot.shared.w;packet.h=slot.shared.h;packet.planes=slot.shared.planes;
@@ -209,7 +301,7 @@ class FrameDelivery {
                                 if(hr==S_OK){
                                     ++stat.accepted;lastAccepted=Clock::now();
                                     if(real){++stat.real;retire();}
-                                    else{++stat.midpoints;++p.cursor;p.retries=0;p.due=lastAccepted+std::chrono::microseconds(step);}
+                                    else{++stat.midpoints;if(p.cursor==0)++stat.firstGenerated;else ++stat.secondGenerated;++p.cursor;p.retries=0;p.due=lastAccepted+std::chrono::microseconds(step);}
                                 }else{
                                     ++stat.rejected;
                                     if(real){
@@ -223,7 +315,7 @@ class FrameDelivery {
                     }
                 }
                 stat.blocking=blocking;
-                if(stat.attempts||stat.pairs||stat.gpuWaits||stat.stale||stat.abandoned||stat.capacitySkips||stat.bufferStalls)merge(stat);
+                if(stat.attempts||stat.pairs||stat.gpuWaits||stat.stale||stat.abandoned||stat.capacitySkips||stat.bufferStalls||stat.mutexMisses)merge(stat);
                 std::this_thread::sleep_for(1ms);
             }
         }catch(...){std::lock_guard lock(mutex);failure=std::current_exception();}
@@ -232,6 +324,12 @@ class FrameDelivery {
 public:
     FrameDelivery(Gpu const& producer,Gpu consumer,Options const& o,UINT w,UINT h):fg(producer),output(std::move(consumer)),opt(o),swapW(w),swapH(h){
         atlasPlanes=(o.multiplier==0||o.multiplier==3)?3u:2u;
+        native=o.fermiNative;nativeBlocking=o.blockingPresent;
+        if(native){
+            budget_guard(fg,UINT64(w)*h*4*nativeImages.size());
+            for(auto& i:nativeImages)i.buffer.init(fg);
+            stats.blocking=nativeBlocking;return;
+        }
         budget_guard(fg,UINT64(w)*h*4*atlasPlanes*4);
         for(auto& buffer:outputBuffers)buffer.init(output);
         for(auto& s:slots)s.shared=SharedPair(fg,output,w,h,atlasPlanes);
@@ -248,34 +346,86 @@ public:
     Gpu const& output_gpu()const{return output;}
     uint64_t allocate_id(){return ++ids;}
     double inflight_ms()const{auto t=presentStarted.load();return t?double(std::max<int64_t>(0,monotonic_us()-t))/1000.0:0.0;}
-    unsigned pending_output()const{return outputPending.load();}
+    bool is_native()const{return native;}
+    void tick(){if(native)native_tick();}
+    unsigned pending_output()const{if(native){unsigned n=0;for(auto const& i:nativeImages)if(i.buffer.pending)++n;return n;}return outputPending.load();}
+    double allocated_mib()const{
+        if(!native)return -1;
+        uint64_t bytes=0;for(auto const& i:nativeImages)if(i.buffer.image)bytes+=UINT64(i.buffer.w)*i.buffer.h*4;
+        return double(bytes)/1048576.0;
+    }
+    void memory_resources(std::vector<com_ptr<IDXGIResource>>& out)const{
+        if(native)for(auto const& i:nativeImages)if(i.buffer.image)out.push_back(i.buffer.image.as<IDXGIResource>());
+        // Shared textures are owned by two threads; do not read mutable slots from here.
+    }
     unsigned refresh_hz()const{return refreshHz.load();}
     UINT planes()const{return atlasPlanes;}
-    unsigned busy_slots()const{unsigned n=0;for(auto const& s:slots)if(s.state.load()!=0)++n;return n;}
-    void start(com_ptr<IDXGISwapChain> chain,UINT f,HANDLE c){swap=std::move(chain);flags=f;capacity=c;done=false;worker=std::jthread([this](std::stop_token token){run(token);});}
+    unsigned busy_slots()const{if(native)return nativeCount();unsigned n=0;for(auto const& s:slots)if(s.state.load()!=0)++n;return n;}
+    void start(com_ptr<IDXGISwapChain> chain,UINT f,HANDLE c){swap=std::move(chain);flags=f;capacity=c;
+        if(native){
+            if(!opt.tracePath.empty()){nativeTrace.open(std::filesystem::path(opt.tracePath),std::ios::out|std::ios::trunc);if(nativeTrace.is_open())nativeTrace<<"pid,present_id,source_id,kind,qpc_begin,qpc_end,accepted,hresult,marker\n";}
+            return;
+        }
+        done=false;worker=std::jthread([this](std::stop_token token){run(token);});}
     int reserve(){
+        if(native){
+            native_poll();
+            unsigned queuedReal=0,free=0;
+            for(auto const& i:nativeImages){if(i.state==2&&i.phase==0)++queuedReal;if(!i.state)++free;}
+            if(queuedReal>=2||free<atlasPlanes){
+                if(nativeBlockedAt==Clock::time_point{})nativeBlockedAt=Clock::now();return -1;
+            }
+            if(nativeBlockedAt!=Clock::time_point{}){++stats.bufferStalls;stats.bufferStallMs+=ms(Clock::now()-nativeBlockedAt);nativeBlockedAt={};}
+            reservation.fill(-1);unsigned n=0;
+            for(int i=0;i<static_cast<int>(nativeImages.size())&&n<atlasPlanes;++i)if(!nativeImages[i].state){nativeImages[i].state=1;reservation[n++]=i;}
+            return 0;
+        }
         for(int i=0;i<static_cast<int>(slots.size());++i){int free=0;if(slots[i].state.compare_exchange_strong(free,1))return i;}
         return -1;
     }
     bool prepare(int i,UINT w,UINT h){
+        if(native){
+            UINT64 needed=0;for(int index:reservation)if(index>=0){auto const& b=nativeImages[index].buffer;if(!b.image||b.w!=w||b.h!=h)needed+=UINT64(w)*h*4;}
+            if(needed)budget_guard(fg,needed);
+            for(int index:reservation)if(index>=0)nativeImages[index].buffer.prepare(fg,w,h,1);
+            return true;
+        }
         auto& s=slots[i];
         if(s.shared.w!=w||s.shared.h!=h)s.shared=SharedPair(fg,output,w,h,atlasPlanes);
-        s.locked=acquire_pair(s.shared.writer.get(),0);
+        auto before=Clock::now();s.locked=acquire_pair(s.shared.writer.get(),0);
+        {std::lock_guard lock(mutex);stats.producerMutexMs+=ms(Clock::now()-before);if(!s.locked)++stats.producerMutexMisses;}
         return s.locked;
     }
-    void cancel(int i){auto& s=slots[i];if(s.locked){check_hresult(s.shared.writer->ReleaseSync(0));s.locked=false;}s.state.store(0,std::memory_order_release);}
+    void cancel(int i){if(native){for(int index:reservation)if(index>=0)nativeImages[index].state=0;reservation.fill(-1);return;}auto& s=slots[i];if(s.locked){check_hresult(s.shared.writer->ReleaseSync(0));s.locked=false;}s.state.store(0,std::memory_order_release);}
     void copy_image(int i,ID3D11Texture2D* image,UINT plane){
+        if(native){require(plane<atlasPlanes&&reservation[plane]>=0,"Invalid native reservation.");fg.ctx->CopyResource(nativeImages[reservation[plane]].buffer.image.get(),image);return;}
         auto& s=slots[i];require(s.locked&&plane<s.shared.planes,"Output slot or plane invalid.");
         fg.ctx->CopySubresourceRegion(s.shared.write.get(),0,0,plane*s.shared.h,0,image,0,nullptr);
     }
     void publish(int i,uint64_t source,uint64_t midpoint,uint64_t second,bool repeat,bool marker,int64_t half,Clock::time_point capture){
+        if(native){
+            auto now=Clock::now();unsigned count=1+(midpoint?1:0)+(second?1:0);
+            int64_t step=frame_step_us(half*2,count,nativeRefreshUs,opt.vsync&&!opt.fastLegacy);
+            for(UINT plane=0;plane<atlasPlanes;++plane){
+                auto& img=nativeImages[reservation[plane]];bool real=plane==atlasPlanes-1;
+                uint64_t id=real?allocate_id():(plane==0?midpoint:second);
+                if(!id){img.state=0;continue;}
+                img.phase=real?0:plane+1;img.source=source;img.id=id;img.epoch=epoch.load();img.repeat=repeat;img.marker=marker;img.retries=0;
+                img.capture=capture;img.published=now;img.step=step;
+                img.due=now+std::chrono::microseconds(step*(real?count-1:plane));
+                img.deadline=now+std::chrono::microseconds(std::max<int64_t>(100000,half*4));
+                img.state=2;
+            }
+            reservation.fill(-1);fg.ctx->Flush();++stats.pairs;stats.ageMs+=ms(now-capture);return;
+        }
         auto& s=slots[i];s.source=source;s.midpoint=midpoint;s.second=second;s.repeat=repeat;s.marker=marker;s.halfUs=half;s.capture=capture;s.published=Clock::now();s.epoch=epoch.load();
         fg.ctx->Flush();check_hresult(s.shared.writer->ReleaseSync(1));s.locked=false;s.state.store(2,std::memory_order_release);
     }
-    void set_visible(bool v){visible=v;++epoch;}
+    void set_visible(bool v){visible=v;++epoch;if(native&&!v)native_clear();}
     DeliveryStats take_stats(){std::lock_guard lock(mutex);auto result=stats;stats=DeliveryStats{};stats.blocking=result.blocking;return result;}
     void check_failure(){std::lock_guard lock(mutex);if(failure)std::rethrow_exception(failure);}
     void shutdown(){
+        if(native){if(nativeTrace.is_open()){nativeTrace.flush();nativeTrace.close();}return;}
         if(!worker.joinable())return;
         worker.request_stop();
         // DXGI can depend on the HWND message thread. Keep pumping during shutdown.
@@ -316,7 +466,7 @@ static int output_buffer_test(Gpu const& g){
     constexpr UINT w=64,h=32;
     std::array<DeliveryOutputBuffer,2> buffers;
     for(auto& b:buffers)b.init(g);
-    for(UINT planes:{2u,3u,2u}){
+    for(UINT planes:{1u,2u,3u,2u}){
     auto read=texture(g,w,h*planes,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
     std::vector<uint8_t> pixels(size_t(w)*h*planes*4);
     for(auto& b:buffers)b.prepare(g,w,h,planes);

@@ -117,3 +117,7 @@ static_assert(frame_step_us(50000,2,16667,true)==25000);
 static_assert(triple_fits(20,60)&&!triple_fits(30,60));
 constexpr bool adaptive_work_test(){AdaptiveWork a;for(int i=0;i<4;++i)a.update(false,true,true);if(a.multiplier!=3||!a.enhanced)return false;for(int i=0;i<2;++i)a.update(true,false,true);return a.multiplier==2&&!a.enhanced;}
 static_assert(adaptive_work_test());
+
+// Generated phases precede their associated real image; chronological source IDs win.
+constexpr unsigned native_order(unsigned phase){return phase?phase:3;}
+static_assert(native_order(1)<native_order(2)&&native_order(2)<native_order(0));

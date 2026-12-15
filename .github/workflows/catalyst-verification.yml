@@ -29,10 +29,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Compare v0.4.5.4 versus current revision (WARP only)
+      - name: Compare v0.4.6 versus current revision (WARP only)
         shell: pwsh
         run: |
-          python catalyst/catalyst.py --repo splitframe --baseline c889fc44c19d40bf724aa841be33187ffe530d4e --candidate "${{ github.sha }}" --config splitframe/.catalyst/warp-verification.json --report regression.json --text
+          python catalyst/catalyst.py --repo splitframe --baseline 479d4137f3dae1b31c1eaae28efe1a1fd84b6036 --candidate "${{ github.sha }}" --config splitframe/.catalyst/warp-verification.json --report regression.json --text
       - uses: actions/upload-artifact@v4
         if: always()
         with:

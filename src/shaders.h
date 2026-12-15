@@ -83,6 +83,42 @@ void EstimateFast(uint3 id : SV_DispatchThreadID) {
     }
     motionOut[id.xy]=float4(float2(best),residual,1.0);
 }
+// 1 motion block per group, 25 candidates evaluated in parallel; only the
+// 11x11 four-pixel lattice used by the original estimator is cached.
+groupshared float tileA[121],tileB[121],candidateCost[25];
+[numthreads(32,1,1)]
+void EstimateCache(uint3 group:SV_GroupID,uint3 lane:SV_GroupThreadID){
+    if(group.x>=(width+31)/32||group.y>=(height+31)/32)return;
+    int2 origin=int2(group.xy)*32;
+    for(uint i=lane.x;i<121;i+=32){
+        int2 p=origin+int2(int(i%11)*4-4,int(i/11)*4-4);
+        tileA[i]=luminance(prevImage.Load(int3(bounded(p),0)).rgb);
+        tileB[i]=luminance(nextImage.Load(int3(bounded(p),0)).rgb);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(lane.x<25){
+        int2 d=int2(int(lane.x%5)-2,int(lane.x/5)-2);
+        float err=0;
+        [unroll]for(int y=0;y<4;y++)[unroll]for(int x=0;x<4;x++){
+            int2 p=int2(2+x*2,2+y*2);
+            int2 a=p-d,b=p+d;
+            err+=abs(tileA[a.y*11+a.x]-tileB[b.y*11+b.x]);
+        }
+        candidateCost[lane.x]=err/16.0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(lane.x==0){
+        int2 best=int2(0,0);float residual=candidateCost[12],score=residual;
+        if(residual>=0.001){
+            [loop]for(int i=0;i<25;++i){
+                if(i==12)continue;int2 d=int2(i%5-2,i/5-2)*4;
+                float r=candidateCost[i],s=r+0.0002*float(abs(d.x)+abs(d.y));
+                if(s<score){score=s;residual=r;best=d;}
+            }
+        }
+        motionOut[group.xy]=float4(float2(best),residual,1);
+    }
+}
 [numthreads(16,8,1)]
 void Interpolate(uint3 id : SV_DispatchThreadID) {
     if (id.x>=width || id.y>=height) return;

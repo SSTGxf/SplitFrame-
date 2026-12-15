@@ -45,6 +45,8 @@ public sealed class Profile
     public bool DynamicUpload {get;set;}
     public bool BlockingPresent {get;set;}
     public bool SerialDelivery {get;set;}
+    public bool FermiNative {get;set;}
+    public bool FermiCache {get;set;}
     public bool BlendFallback {get;set;}
     public bool Auto {get;set;}
     public override string ToString() => Name;
@@ -113,7 +115,7 @@ internal sealed class Studio : Form
 
     public Studio(bool startTray)
     {
-        Text="SplitFrame Studio • Mirage v0.4.6.0";
+        Text="SplitFrame Studio • Mirage v0.4.6.1";
         Size=new Size(1180,790); MinimumSize=new Size(900,650); StartPosition=FormStartPosition.CenterScreen;
         BackColor=Bg;ForeColor=TextColor;Font=new Font("Segoe UI",10);
         Directory.CreateDirectory(root);LoadPrefs();
@@ -357,7 +359,9 @@ internal sealed class Studio : Form
                             case "dedupe":p.Dedupe=on;break;
                             case "dynamicUpload":p.DynamicUpload=on;break;
                             case "blockingPresent":p.BlockingPresent=on;break;
-                            case "serialDelivery":p.SerialDelivery=on;break;
+                            case "serialDelivery":p.SerialDelivery=on;if(on)p.FermiNative=false;break;
+                            case "fermiNative":p.FermiNative=on;if(on)p.SerialDelivery=false;break;
+                            case "fermiCache":p.FermiCache=on;break;
                             case "blendFallback":p.BlendFallback=on;break;
                             case "profileAuto":p.Auto=on;break;
                         }break;
@@ -609,7 +613,7 @@ internal sealed class Studio : Form
     {
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
-        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");args.AddRange(new[]{"--hud-scale",Math.Clamp(p.HudScale,50,150).ToString(),"--hud-opacity",Math.Clamp(p.HudOpacity,35,100).ToString(),"--hud-corner",Math.Clamp(p.HudCorner,0,3).ToString()});if(p.FastLegacy&&!p.ExperimentalPresent)args.Add("--fast-legacy");if(p.Dedupe)args.Add("--dedupe");if(p.DynamicUpload)args.Add("--dynamic-upload");if(p.BlockingPresent)args.Add("--blocking-present");if(p.SerialDelivery)args.Add("--serial-delivery");if(p.BlendFallback)args.Add("--blend-fallback");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString(),"--multiplier",Math.Clamp(p.Mult,0,3).ToString(),"--output-height",p.OutputHeight.ToString(),"--enhance",Math.Clamp(p.Enhance,0,2).ToString()});
+        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");args.AddRange(new[]{"--hud-scale",Math.Clamp(p.HudScale,50,150).ToString(),"--hud-opacity",Math.Clamp(p.HudOpacity,35,100).ToString(),"--hud-corner",Math.Clamp(p.HudCorner,0,3).ToString()});if(p.FastLegacy&&!p.ExperimentalPresent)args.Add("--fast-legacy");if(p.Dedupe)args.Add("--dedupe");if(p.DynamicUpload)args.Add("--dynamic-upload");if(p.BlockingPresent)args.Add("--blocking-present");if(p.SerialDelivery)args.Add("--serial-delivery");if(p.FermiNative&&!p.SerialDelivery)args.Add("--fermi-native");if(p.FermiCache)args.Add("--fermi-cache");if(p.BlendFallback)args.Add("--blend-fallback");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString(),"--multiplier",Math.Clamp(p.Mult,0,3).ToString(),"--output-height",p.OutputHeight.ToString(),"--enhance",Math.Clamp(p.Enhance,0,2).ToString()});
         targetPid=w.Pid;manualProfile=new Profile{Name=p.Name,Quality=p.Quality,Exe=w.Exe};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";lastMetricAt=null;UpdateMetrics(null);
         csv.Add("utc,captured_consumed_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height,wgc_arrivals_fps,source_ready_fps");
         try{
