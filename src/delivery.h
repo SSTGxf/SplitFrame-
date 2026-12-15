@@ -117,7 +117,7 @@ class FrameDelivery {
         for(auto& i:nativeImages)if((i.state==2||i.state==3)&&i.buffer.pending){
             if(i.buffer.poll(fg)){
                 double age=ms(Clock::now()-i.buffer.submitted);
-                if((i.state==2&&i.retries==0)||i.retiringProduction){stats.productionMs+=age;++stats.productionSamples;}
+                if(i.retiringProduction){stats.productionMs+=age;++stats.productionSamples;i.retiringProduction=false;}
                 else{stats.maxFenceAgeMs=std::max(stats.maxFenceAgeMs,age);stats.gpuWaitMs+=age;++stats.gpuWaits;}
                 if(i.state==3)i.state=0;
             }else if(tick-i.buffer.submitted>std::chrono::microseconds(2*nativeRefreshUs))oldPending=true;
@@ -129,7 +129,6 @@ class FrameDelivery {
     void native_retire(NativeImage& i){
         // End is issued immediately after the last texture read/write, BEFORE Present.
         // On skipped frames it follows the producer copy already queued on this context.
-        i.retiringProduction=i.state==2&&i.retries==0&&i.buffer.pending;
         if(!i.buffer.pending){i.buffer.submit(fg);flushRetired=true;}i.state=3;
     }
     void native_clear(){
@@ -513,7 +512,7 @@ public:
                 if(reservation[plane]<0){require(!id,"Missing reserved phase.");continue;}
                 auto& img=nativeImages[reservation[plane]];
                 if(!id){img.state=0;continue;}
-                img.retiringProduction=false;img.phase=real?0:plane+1;img.source=source;img.id=id;img.epoch=epoch.load();img.repeat=repeat;img.marker=marker;img.retries=0;
+                img.retiringProduction=true;img.phase=real?0:plane+1;img.source=source;img.id=id;img.epoch=epoch.load();img.repeat=repeat;img.marker=marker;img.retries=0;
                 img.capture=capture;img.published=now;img.step=step;
                 img.due=real?tail:anchor+us(step*plane);
                 img.deadline=real?tail+slack:tail;
@@ -558,6 +557,7 @@ public:
             require(checked==3,"Native phase count mismatch.");
             auto deadline=Clock::now()+10s;while(nativeCount()&&Clock::now()<deadline){native_poll();std::this_thread::sleep_for(1ms);}
             require(nativeCount()==0,"Native texture fence retirement timed out.");
+            require(stats.productionSamples>=(round+1)*3,"Production fence samples were lost.");
         }
         for(unsigned count:{1u,2u}){
             int slot=reserve(count,true);
