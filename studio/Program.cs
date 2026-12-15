@@ -77,6 +77,7 @@ internal sealed class Studio : Form
     TextBox? nameBox,exeBox,hardwareText;
     Button? startButton;
     Process? worker;
+    EventWaitHandle? stopEvent;
     int targetPid=0,suppressedPid=0;
     bool diagnostic=false, busy=false, loading=false, closing=false;
     string current="Dashboard",hardware="",lastMetric="No telemetry yet";
@@ -357,9 +358,14 @@ internal sealed class Studio : Form
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
         if(p.Fullscreen)args.Add("--fullscreen");if(!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});
         targetPid=w.Pid;manualProfile=p;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";
-        csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,readback_queue_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct");
-        Run(args,false);
-        if(worker==null)targetPid=0;
+        csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct");
+        try{
+            string eventName=@"Local\SplitFrame.Stop."+Guid.NewGuid().ToString("N");
+            stopEvent=new EventWaitHandle(false,EventResetMode.ManualReset,eventName);
+            args.AddRange(new[]{"--stop-event",eventName});
+            Run(args,false);
+        }catch(Exception e){Append("Session initialization failed: "+e.Message);}
+        if(worker==null){targetPid=0;stopEvent?.Dispose();stopEvent=null;}
     }
     void StartDiagnostic(bool bench,int w,int h)
     {
@@ -395,7 +401,7 @@ internal sealed class Studio : Form
     {
         if(worker!=p)return;
         int code=p.ExitCode;bool wasDiag=diagnostic;int pid=targetPid;
-        worker=null;targetPid=0;diagnostic=false;p.Dispose();
+        worker=null;targetPid=0;diagnostic=false;p.Dispose();stopEvent?.Dispose();stopEvent=null;
         if(!wasDiag&&pid!=0)suppressedPid=pid;
         Append((wasDiag?"Diagnostic":"Mirage")+" exited with code "+code+".");
         RefreshStatus();
@@ -405,8 +411,8 @@ internal sealed class Studio : Form
         if(worker is not Process p)return;
         if(suppress&&targetPid!=0)suppressedPid=targetPid;
         worker=null;targetPid=0;diagnostic=false;
-        try{if(!p.HasExited){p.CloseMainWindow();if(!p.WaitForExit(350)){p.Kill(true);p.WaitForExit(1500);}}}catch(Exception e){Append("Stop: "+e.Message);}
-        p.Dispose();Append("Mirage stopped.");RefreshStatus();
+        try{if(!p.HasExited){if(stopEvent!=null)stopEvent.Set();else p.CloseMainWindow();if(!p.WaitForExit(1500)){p.Kill(true);p.WaitForExit(1500);}}}catch(Exception e){Append("Stop: "+e.Message);}
+        p.Dispose();stopEvent?.Dispose();stopEvent=null;Append("Mirage stopped.");RefreshStatus();
     }
     void Tick()
     {
