@@ -27,6 +27,7 @@ public sealed class Profile
     public string FG {get;set;} = "";
     public int Quality {get;set;} = 0;
     public int Mult {get;set;} = 2;
+    public int Pacing {get;set;} = 1;
     public int OutputHeight {get;set;}
     public int Enhance {get;set;}
     public int Cap {get;set;} = 60;
@@ -108,6 +109,10 @@ internal sealed class Studio : Form
     bool webReady=false;
     readonly JsonSerializerOptions jsonOptions=new(){PropertyNamingPolicy=JsonNamingPolicy.CamelCase};
     EventWaitHandle? stopEvent;
+    Profile? runningProfile;
+    long runningHandle;
+    int launchGeneration;
+    bool recoveryUsed;
     int targetPid=0,suppressedPid=0,activeSourceIndex=-1,activeFgIndex=-1;
     bool diagnostic=false, busy=false, loading=false, closing=false;
     string current="Dashboard",hardware="",lastMetric="No telemetry yet",memoryEvidence="",fermiEvidence="";
@@ -158,7 +163,7 @@ internal sealed class Studio : Form
 
     public Studio(bool startTray)
     {
-        Text="SplitFrame Studio • Mirage v0.5.1";
+        Text="SplitFrame Studio • Mirage v0.5.2";
         Size=new Size(1180,790); MinimumSize=new Size(900,650); StartPosition=FormStartPosition.CenterScreen;
         BackColor=Bg;ForeColor=TextColor;Font=new Font("Segoe UI",10);
         Directory.CreateDirectory(root);LoadPrefs();if(prefs.TelemetryUpload)uploadStatus="Ready — finish a session";
@@ -390,11 +395,12 @@ internal sealed class Studio : Form
                             case "source":if(v==""||adapters.Any(a=>a.Identity==v))p.Source=v;break;
                             case "fg":if(v==""||adapters.Any(a=>a.Identity==v)){p.FG=v;p.Output="";}break;
                             case "quality":p.Quality=Math.Clamp(n,0,2);break;
+                            case "pacing":p.Pacing=Math.Clamp(n,0,2);break;
                             case "mult":p.Mult=Math.Clamp(n,0,3);break;
                             case "outputHeight":if(n==0||n==720||n==1080)p.OutputHeight=n;break;
                             case "enhance":p.Enhance=Math.Clamp(n,0,2);break;
                             case "cap":p.Cap=Math.Clamp(n,10,60);break;
-                            case "transferHeight":if(n==-1||n==0||n==540||n==720||n==1080)p.TransferHeight=n;break;
+                            case "transferHeight":if(n==-2||n==-1||n==0||n==360||n==540||n==720||n==1080)p.TransferHeight=n;break;
                             case "mode":p.Fullscreen=n==1;p.Overlay=n==2;break;
                             case "output":p.Output=v;break;
                             case "vsync":p.Vsync=on;break;
@@ -664,14 +670,15 @@ internal sealed class Studio : Form
     }
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool IsIconic(IntPtr window);
-    void StartGame(Profile p,GameWindow w)
+    void StartGame(Profile p,GameWindow w,bool recovered=false)
     {
         if(IsIconic(new IntPtr(w.Handle))){
             suppressedPid=w.Pid;WebToast("Restore the game window and use Borderless or Windowed mode before enabling FG.");return;
         }
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
-        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");args.AddRange(new[]{"--hud-scale",Math.Clamp(p.HudScale,50,150).ToString(),"--hud-opacity",Math.Clamp(p.HudOpacity,35,100).ToString(),"--hud-corner",Math.Clamp(p.HudCorner,0,3).ToString()});if(p.FastLegacy&&!p.ExperimentalPresent)args.Add("--fast-legacy");if(p.Dedupe)args.Add("--dedupe");if(p.DynamicUpload)args.Add("--dynamic-upload");if(p.BlockingPresent)args.Add("--blocking-present");if(p.SerialDelivery)args.Add("--serial-delivery");if(p.FermiNative&&!p.SerialDelivery)args.Add("--fermi-native");if(p.FermiCache)args.Add("--fermi-cache");if(p.BlendFallback)args.Add("--blend-fallback");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString(),"--multiplier",Math.Clamp(p.Mult,0,3).ToString(),"--output-height",p.OutputHeight.ToString(),"--enhance",Math.Clamp(p.Enhance,0,2).ToString()});
+        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");args.AddRange(new[]{"--hud-scale",Math.Clamp(p.HudScale,50,150).ToString(),"--hud-opacity",Math.Clamp(p.HudOpacity,35,100).ToString(),"--hud-corner",Math.Clamp(p.HudCorner,0,3).ToString()});if(p.FastLegacy&&!p.ExperimentalPresent)args.Add("--fast-legacy");if(p.Dedupe)args.Add("--dedupe");if(p.DynamicUpload)args.Add("--dynamic-upload");if(p.BlockingPresent)args.Add("--blocking-present");if(p.SerialDelivery)args.Add("--serial-delivery");if(p.FermiNative&&!p.SerialDelivery)args.Add("--fermi-native");if(p.FermiCache)args.Add("--fermi-cache");if(p.BlendFallback)args.Add("--blend-fallback");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--pacing",Math.Clamp(p.Pacing,0,2).ToString(),"--transfer-height",p.TransferHeight.ToString(),"--multiplier",Math.Clamp(p.Mult,0,3).ToString(),"--output-height",p.OutputHeight.ToString(),"--enhance",Math.Clamp(p.Enhance,0,2).ToString()});
+        ++launchGeneration;runningProfile=p;runningHandle=w.Handle;recoveryUsed=recovered;
         targetPid=w.Pid;manualProfile=new Profile{Name=p.Name,Quality=p.Quality,Exe=w.Exe};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";memoryEvidence=fermiEvidence="";lastMetricAt=null;UpdateMetrics(null);
         csv.Add("utc,captured_consumed_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height,wgc_arrivals_fps,source_ready_fps");
         try{
@@ -685,7 +692,7 @@ internal sealed class Studio : Form
                 if(prefs.TelemetryUpload){
                     activeTelemetry=new TelemetrySession(sessionTrace,new{
                         game=Path.GetFileName(w.Exe),source=adapters.FirstOrDefault(a=>a.Index==s)?.Label,fg=adapters.FirstOrDefault(a=>a.Index==f)?.Label,
-                        p.Quality,p.Mult,p.OutputHeight,p.Enhance,p.Cap,p.TransferHeight,p.Fullscreen,p.Overlay,p.Vsync,p.ExperimentalPresent,p.FastLegacy,p.Dedupe,
+                        p.Quality,p.Mult,p.Pacing,p.OutputHeight,p.Enhance,p.Cap,p.TransferHeight,p.Fullscreen,p.Overlay,p.Vsync,p.ExperimentalPresent,p.FastLegacy,p.Dedupe,
                         p.DynamicUpload,p.BlockingPresent,p.SerialDelivery,p.FermiNative,p.FermiCache,p.BlendFallback
                     });
                 }
@@ -755,16 +762,31 @@ internal sealed class Studio : Form
                 if(proc.ExitCode!=0||!File.Exists(raw))throw new InvalidOperationException("PresentMon capture failed: "+(error+output).Trim());
                 await Task.Delay(1500,cancel.Token);
                 if(worker!=running||sessionTrace!=trace)throw new InvalidOperationException("Mirage session changed during capture.");
-                var samples=new List<(string Label,double Fps,double P95,int Count)>();
+                var samples=new List<(string Label,double Fps,double P95,double P99,int Count)>();
                 var result=await Task.Run(()=>DisplayEvidence.Analyze(raw,trace,mid,gid,
-                    (label,fps,p95,n)=>samples.Add((label,fps,p95,n))),cancel.Token);
+                    (label,fps,p95,p99,n)=>samples.Add((label,fps,p95,p99,n))),cancel.Token);
                 if(worker!=running||sessionTrace!=trace)return;
-                foreach(var sample in samples)activeTelemetry?.RecordDisplay(sample.Label,sample.Fps,sample.P95,sample.Count);
+                foreach(var sample in samples)activeTelemetry?.RecordDisplay(sample.Label,sample.Fps,sample.P95,sample.Count,sample.P99);
                 File.WriteAllText(Path.Combine(folder,"summary.txt"),result);
                 displayVerification=result;Append(result);Append("Display evidence: "+folder);
             }finally{if(!proc.HasExited){try{proc.Kill(true);await proc.WaitForExitAsync();}catch(InvalidOperationException){}}}
         }catch(Exception e){displayVerification="Unavailable — "+e.Message;Append(displayVerification);}
         finally{verificationCancel=null;verifying=false;PushWeb(true);}
+    }
+    async Task RecoverWindow(Profile profile,int pid,long oldHandle,int generation)
+    {
+        for(int i=0;i<12;i++){
+            await Task.Delay(250);
+            if(closing||worker!=null||generation!=launchGeneration||busy)return;
+            try{using var game=Process.GetProcessById(pid);if(game.HasExited)return;}
+            catch(ArgumentException){return;}catch(InvalidOperationException){return;}
+            RefreshWindows();
+            var replacement=windows.FirstOrDefault(x=>x.Pid==pid&&x.Handle!=oldHandle&&
+                string.Equals(x.Exe,profile.Exe,StringComparison.OrdinalIgnoreCase));
+            if(replacement==null||IsIconic(new IntPtr(replacement.Handle)))continue;
+            Append("Game window replaced. Reconnecting once.");
+            StartGame(profile,replacement,true);return;
+        }
     }
     void Ended(Process p)
     {
@@ -772,13 +794,17 @@ internal sealed class Studio : Form
         verificationCancel?.Cancel();
         int code=p.ExitCode;bool wasDiag=diagnostic;int pid=targetPid;
         worker=null;targetPid=0;diagnostic=false;p.Dispose();stopEvent?.Dispose();stopEvent=null;
-        if(!wasDiag){if(pid!=0)suppressedPid=pid;FinishTelemetry(code,"engine-exited");}
-        if(code!=0&&!wasDiag)WebToast("Mirage stopped. Check the engine log, restore the game window and try Borderless or Windowed mode.");
+        bool lost=!wasDiag&&code==42;
+        if(!wasDiag){if(pid!=0)suppressedPid=pid;FinishTelemetry(code,lost?"window-closed":"engine-exited");}
+        if(lost&&!recoveryUsed&&runningProfile is Profile profile)
+            _=RecoverWindow(profile,pid,runningHandle,launchGeneration);
+        if(code!=0&&!wasDiag&&!lost)WebToast("Mirage stopped. Check the engine log, restore the game window and try Borderless or Windowed mode.");
         Append((wasDiag?"Diagnostic":"Mirage")+" exited with code "+code+".");
         RefreshStatus();
     }
     void Stop(bool suppress,bool targetLost=false)
     {
+        ++launchGeneration;
         if(worker is not Process p)return;
         verificationCancel?.Cancel();
         if(suppress&&targetPid!=0)suppressedPid=targetPid;

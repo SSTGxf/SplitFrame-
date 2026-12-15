@@ -635,7 +635,7 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
 
 struct Options {
     bool list=false,test=false,warp=false,automatic=false,fullscreen=false,sameMonitor=false;
-    int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720,multiplier=2,outputHeight=0,enhance=0;
+    int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720,pacing=1,multiplier=2,outputHeight=0,enhance=0;
     bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
     bool captureOnly=false,sameAdapterTest=false;
     bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false;
@@ -657,6 +657,7 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--multiplier")o.multiplier=integer();
         else if(a==L"--output-height")o.outputHeight=integer();
         else if(a==L"--enhance")o.enhance=integer();
+        else if(a==L"--pacing")o.pacing=integer();
         else if(a==L"--transfer-height")o.transferHeight=integer();
         else if(a==L"--overlay")o.overlay=true;
         else if(a==L"--hud")o.hud=true;
@@ -697,7 +698,8 @@ static Options parse(int argc,wchar_t** argv) {
     require(o.hudScale>=50&&o.hudScale<=150&&o.hudOpacity>=35&&o.hudOpacity<=100&&o.hudCorner>=0&&o.hudCorner<=3,"Invalid HUD configuration.");
     require(o.base>=10&&o.base<=60&&o.duration>=0&&o.source>=-1&&o.fg>=-1,"Invalid option range.");
     require(o.quality>=0&&o.quality<=2&&o.benchWidth>=64&&o.benchWidth<=4096&&o.benchHeight>=64&&o.benchHeight<=4096,"Invalid quality or benchmark dimensions.");
-    require(o.transferHeight==-1||o.transferHeight==0||o.transferHeight==540||o.transferHeight==720||o.transferHeight==1080,"Invalid transfer height.");
+    require(o.pacing>=0&&o.pacing<=2,"Invalid pacing mode.");
+    require(o.transferHeight==-2||o.transferHeight==360||o.transferHeight==-1||o.transferHeight==0||o.transferHeight==540||o.transferHeight==720||o.transferHeight==1080,"Invalid transfer height.");
     require(o.multiplier>=0&&o.multiplier<=3&&(o.outputHeight==0||o.outputHeight==720||o.outputHeight==1080)&&o.enhance>=0&&o.enhance<=2,"Invalid multiplier or enhancement.");
     require(!o.warp||o.test||o.benchmark||o.scaleTest||o.fabricBenchmark||o.outputBufferTest||o.postTest||o.nativeTest,"WARP is diagnostic only.");
     require(!(o.fermiNative&&o.serialDelivery),"Choose Fermi Native or serial compatibility, not both.");
@@ -926,6 +928,7 @@ public:
     unsigned get_ring_full(){return ringFull.exchange(0);}
     unsigned get_ring_superseded(){return ringSuperseded.exchange(0);}
     bool has_ready(){std::lock_guard lock(mutex);return !ready.empty();}
+    void request_stop(){thread.request_stop();}
     bool done()const{return finished.load();}
 };
 #include "hud.h"
@@ -1125,7 +1128,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     if(!opt.tracePath.empty()){
         auto path=std::filesystem::path(opt.tracePath);path+=L".metrics.csv";
         metricsFile.open(path,std::ios::out|std::ios::trunc);
-        if(metricsFile.is_open())metricsFile<<"elapsed_s,captured_fps,midpoint_present_fps,present_accepted_fps,skipped,probable_duplicates,cuts,capture_to_upload_ms,pair_wall_ms,payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_budget_pct,fg_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,width,height,wgc_arrivals_fps,source_ready_fps,source_submit_ms,backbuffer_copy_call_ms,midpoint_cpu_submit_ms,real_cpu_submit_ms,gpu_timer_samples,gpu_timer_missed,gpu_timer_failed,gpu_timer_disjoint,gpu_timer_pending,completion_pending,staging_full,staging_superseded,real_accepted,midpoint_accepted,real_abandoned,skip_capacity,skip_repeat,blocking_present,delivery_worker,delivery_queue_full,delivery_stale_midpoints,delivery_pair_age_ms,delivery_publish_ms,delivery_gpu_wait_ms,delivery_present_inflight_ms,delivery_slots_busy,delivery_output_pending,delivery_buffer_stalls,delivery_buffer_stall_ms,delivery_capacity_skips,delivery_mid_capacity_waits,accepted_multiplier,requested_multiplier,active_multiplier,output_width,output_height,enhancement_active,refresh_hz,fermi_native,source_timestamp_samples,source_cadence_ms,cpu_superseded,fg_local_mib,fg_nonlocal_mib,fg_local_budget_mib,fg_dedicated_capacity_mib,residency_full,residency_shared,residency_evicted,native_pool_mib,first_generated,second_generated,reader_mutex_misses,reader_mutex_call_ms,writer_mutex_misses,writer_mutex_call_ms,native_max_poll_gap_ms,native_max_fence_age_ms,native_shed_pairs,generated_attempts,native_dispatches_avoided,native_deadline_misses,native_rejected_phases,native_delivery_pct,native_wasted_phases,native_present_interval_p95_ms\n";
+        if(metricsFile.is_open())metricsFile<<"elapsed_s,captured_fps,midpoint_present_fps,present_accepted_fps,skipped,probable_duplicates,cuts,capture_to_upload_ms,pair_wall_ms,payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_budget_pct,fg_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,width,height,wgc_arrivals_fps,source_ready_fps,source_submit_ms,backbuffer_copy_call_ms,midpoint_cpu_submit_ms,real_cpu_submit_ms,gpu_timer_samples,gpu_timer_missed,gpu_timer_failed,gpu_timer_disjoint,gpu_timer_pending,completion_pending,staging_full,staging_superseded,real_accepted,midpoint_accepted,real_abandoned,skip_capacity,skip_repeat,blocking_present,delivery_worker,delivery_queue_full,delivery_stale_midpoints,delivery_pair_age_ms,delivery_publish_ms,delivery_gpu_wait_ms,delivery_present_inflight_ms,delivery_slots_busy,delivery_output_pending,delivery_buffer_stalls,delivery_buffer_stall_ms,delivery_capacity_skips,delivery_mid_capacity_waits,accepted_multiplier,requested_multiplier,active_multiplier,output_width,output_height,enhancement_active,refresh_hz,fermi_native,source_timestamp_samples,source_cadence_ms,cpu_superseded,fg_local_mib,fg_nonlocal_mib,fg_local_budget_mib,fg_dedicated_capacity_mib,residency_full,residency_shared,residency_evicted,native_pool_mib,first_generated,second_generated,reader_mutex_misses,reader_mutex_call_ms,writer_mutex_misses,writer_mutex_call_ms,native_max_poll_gap_ms,native_max_fence_age_ms,native_shed_pairs,generated_attempts,native_dispatches_avoided,native_deadline_misses,native_rejected_phases,native_delivery_pct,native_wasted_phases,native_present_interval_p95_ms,distinct_input_fps,exact_repeats_suppressed,distinct_period_ms,age_bypasses,queue_bypasses,pacing_mode,native_present_interval_p99_ms,native_real_age_ms,native_expired_real_due,native_expired_deadline\n";
         else std::cout<<"WARNING: persistent metrics unavailable."<<std::endl;
     }
     struct ContentProbe {
@@ -1187,6 +1190,14 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     };
     std::cout<<"Capture "<<w<<"x"<<h<<" cap "<<opt.base<<" FPS; dedicated source worker. F12 stops."<<std::endl;
     RefreshBudget phaseBudget;
+    DistinctCadence distinct;
+    Clock::time_point changedAt{};
+    unsigned changed=0,suppressed=0,ageSkips=0,queueSkips=0;
+    auto observeChange=[&](Captured const& sample){
+        auto stamp=sample.sourceAt;
+        if(changedAt!=Clock::time_point{}&&stamp>changedAt)distinct.observe(ms(stamp-changedAt));
+        changedAt=stamp;++changed;
+    };
     unsigned avoided=0;
     bool minimized=false;
     bool warnedFullscreen=false;
@@ -1275,23 +1286,42 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         std::optional<Captured> frame;
         if(delivery){
             if(auto fresh=producer.take()){
-                if(latestCpu){producer.recycle(std::move(latestCpu->pixels));++cpuSuperseded;++dropped;}
-                latestCpu=std::move(fresh);lastReal=now;
+                // Check the pending packet first. A repeated capture must not replace
+                // its timestamp or use an upload, reservation or presentation slot.
+                bool same=latestCpu?
+                    (latestCpu->w==fresh->w&&latestCpu->h==fresh->h&&latestCpu->fingerprint==fresh->fingerprint&&latestCpu->pixels==fresh->pixels):
+                    (!first&&w==fresh->w&&h==fresh->h&&prior==fresh->fingerprint&&priorPixels==fresh->pixels);
+                lastReal=now;
+                if(same){producer.recycle(std::move(fresh->pixels));++suppressed;}
+                else{
+                    if(first&&!latestCpu){distinct={};changedAt={};}
+                    observeChange(*fresh);
+                    if(latestCpu){producer.recycle(std::move(latestCpu->pixels));++cpuSuperseded;++dropped;}
+                    latestCpu=std::move(fresh);
+                }
             }
             // An occupied pool must not stall a real frame just to reserve extra phases.
             if(latestCpu)deliverySlot=delivery->reserve(paused?1u:requested,delivery->is_native()||opt.multiplier==0);
             if(deliverySlot>=0&&latestCpu){frame=std::move(latestCpu);latestCpu.reset();}
             else if(deliverySlot<0&&latestCpu)++deliveryFull;
-        }else if(!schedule.pending)frame=producer.take();
+        }else if(!schedule.pending){
+            frame=producer.take();
+            if(frame&&!first&&frame->w==w&&frame->h==h&&frame->fingerprint==prior&&frame->pixels==priorPixels){
+                producer.recycle(std::move(frame->pixels));frame.reset();++suppressed;lastReal=now;
+            }
+            if(frame){if(first){distinct={};changedAt={};}observeChange(*frame);}
+        }
         dropped+=producer.get_skipped();auto newDupes=producer.get_duplicates();duplicates+=newDupes;
         if(newDupes)lastReal=now;
-        if(!frame&&!latestCpu&&!schedule.pending&&producer.done())break;
+        if(!frame&&!latestCpu&&!schedule.pending&&producer.done()&&!producer.has_ready())break;
         if(!frame&&!schedule.pending&&!latestCpu&&now-lastReal>10s)throw std::runtime_error("No new source frames for 10 seconds. Switch to borderless or windowed mode and retry.");
         if(frame){
             bool black=!frame->fingerprint.empty()&&std::all_of(frame->fingerprint.begin(),frame->fingerprint.end(),[](uint8_t x){return x<=2;});
             if(black){if(++blackSamples==1)std::cout<<"CAPTURE WARNING: source sample is black; check target window, capture support and visibility."<<std::endl;}
             else blackSamples=0;
             if(frame->w!=w||frame->h!=h){
+                // Invalidate old-size frames before allocating the replacement pipeline.
+                if(delivery){delivery->set_visible(false);delivery->set_visible(true);}
                 w=frame->w;h=frame->h;
                 probe=ContentProbe{};nextProbeAt=Clock::now();
                 fg.ctx->ClearState();p.reset();
@@ -1301,7 +1331,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 first=true;next=0;historyCount=0;prior.clear();if(!priorPixels.empty())producer.recycle(std::move(priorPixels));priorPixels.clear();cadence=ms(interval);
                 std::cout<<"RESIZE "<<w<<"x"<<h<<" FABRIC upload="<<(p->dynamicUpload?"write-discard-to-default":"update-subresource-default")<<std::endl;
             }
-            if(delivery&&!delivery->prepare(deliverySlot,ow,oh)){
+            if(delivery&&!delivery->is_native()&&!delivery->prepare(deliverySlot,ow,oh)){
                 delivery->cancel(deliverySlot);producer.recycle(std::move(frame->pixels));++dropped;
                 std::this_thread::sleep_for(1ms);continue;
             }
@@ -1309,12 +1339,25 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             p->upload_cpu(frame->pixels.data(),next);uploadMs+=ms(Clock::now()-began);transfer+=ms(Clock::now()-frame->at);
             bytes+=double(w)*h*4;
             auto elapsed=first?interval:frame->at-last;last=frame->at;lastReal=now;++captured;++sourceId;
-            double sourcePeriod=producer.cadence_ms();
+            double sourcePeriod=distinct.period;
             if(sourcePeriod>0)cadence=std::clamp(sourcePeriod,ms(interval),200.0);
             else if(!first)cadence=0.8*cadence+0.2*std::clamp(ms(elapsed),ms(interval),200.0);
-            bool cut=!prior.empty()&&double(difference(prior,frame->fingerprint))/frame->fingerprint.size()>65.0;
+            bool cut=false;
+            if(prior.size()==frame->fingerprint.size()&&!prior.empty()){
+                unsigned large=0;
+                for(size_t k=0;k<prior.size();k+=3){
+                    int rgb=0;
+                    for(size_t c=0;c<3;++c)rgb+=std::abs(int(prior[k+c])-int(frame->fingerprint[k+c]));
+                    if(rgb>180)++large;
+                }
+                // A bright local effect should not reset the entire history.
+                cut=large*6>prior.size()&&double(difference(prior,frame->fingerprint))/prior.size()>58.0;
+            }
             bool expired=ms(Clock::now()-frame->at)>std::max(100.0,2.0*cadence);
             if(expired)++lateFrames;
+            bool discontinuity=!first&&elapsed>250ms;
+            if(cut||discontinuity||first){distinct={};changedAt=frame->sourceAt;historyCount=0;phaseBudget={};}
+            cut=cut||discontinuity;
             bool repeat=!prior.empty()&&prior==frame->fingerprint&&priorPixels==frame->pixels;
             bool midpointAccepted=false;auto midpointStart=Clock::now();
             unsigned mode=delivery?delivery->admitted(requested):requested;
@@ -1322,7 +1365,13 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             if(delivery&&delivery->is_native()){
                 if(first||paused||cut||repeat)phaseBudget={};
                 else {
-                    unsigned allowed=phaseBudget.choose(mode,cadence,delivery->refresh_hz(),delivery->overdue_real());
+                    bool backlog=delivery->overdue_real();
+                    bool tooOld=ms(Clock::now()-frame->sourceAt)>std::max(80.0,cadence*(opt.pacing==0?1.75:opt.pacing==1?2.5:3.0));
+                    if(mode>1&&tooOld)++ageSkips;
+                    else if(mode>1&&backlog)++queueSkips;
+                    unsigned ceiling=opt.pacing==0?std::min(2u,mode):mode;
+                    unsigned allowed=phaseBudget.choose(ceiling,cadence,delivery->refresh_hz(),backlog||tooOld);
+                    allowed=delivery->fit_phases(allowed,cadence);
                     avoided+=requested-allowed;
                     mode=allowed;
                 }
@@ -1330,6 +1379,10 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             bool extra=delivery&&(opt.enhance==1||(opt.enhance==2&&work.enhanced));
             p->refine=extra;p->occlusion=extra;p->cacheKernel=opt.fermiCache;
             bool eligible=mode>1&&midpoint_eligible(first,paused,cut,repeat);
+            if(delivery&&delivery->is_native()){
+                delivery->trim_reservation(eligible?mode:1u);
+                require(delivery->prepare(deliverySlot,ow,oh),"Native output preparation failed.");
+            }
             bool midpointCapacity=eligible&&(delivery||available());
             uint64_t midpointId=0,secondId=0;
             int previous=(next+2)%3,older=historyCount>=2&&!cut?(next+1)%3:-1;
@@ -1383,6 +1436,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 auto publishStart=Clock::now();
                 delivery->publish(deliverySlot,sourceId,midpointId,secondId,repeat,marker,halfUs,frame->sourceAt);
                 deliveryPublishMs+=ms(Clock::now()-publishStart);++deliveryPublished;
+                if(delivery->is_native())delivery->tick();
                 pair+=ms(Clock::now()-began);++pairCount;next=(next+1)%3;
             }else{
                 schedule.arm(tick,hold,hold+budget);
@@ -1394,6 +1448,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         auto end=Clock::now();
         if(end-lastLog>=1s){
             double seconds=std::chrono::duration<double>(end-lastLog).count();
+            check_hresult(fg.dev->GetDeviceRemovedReason());
+            check_hresult(source.dev->GetDeviceRemovedReason());
             auto [ss,fs]=sensors.sample();
             double sb=budget_usage(source),fb=budget_usage(fg);
             std::vector<com_ptr<IDXGIResource>> owned;
@@ -1418,7 +1474,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto full=producer.get_ring_full(),stale=producer.get_ring_superseded();
             auto arrivals=producer.get_arrivals(),ready=producer.get_ready();
             if(delivery&&(opt.multiplier==0||opt.enhance==2)){
-                double captureRate=std::max(double(ready),double(captured))/seconds;
+                double captureRate=distinct.samples?1000.0/std::max(ms(interval),distinct.period):changed/seconds;
                 bool pressure=cpuSuperseded>1||deliveryStats.shedPairs||deliveryStats.abandoned||deliveryStats.capacitySkips||deliveryStats.bufferStallMs>cadence||deliveryStats.stale||presentDrops||full;
                 bool headroom=gpuCount>0&&gpuMs/gpuCount<cadence*0.12&&captured>=3&&realAccepted>=captured*0.8;
                 bool fits=opt.multiplier!=0||(delivery->is_native()?captureRate>0&&captureRate*2.05<delivery->refresh_hz():triple_fits(captureRate,delivery->refresh_hz()));
@@ -1427,12 +1483,12 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             if(opt.transferHeight<0&&(captured||arrivals||full)){
                 double meanTransfer=transfer/std::max(1u,captured),meanPair=pair/std::max(1u,pairCount);
                 double targetMs=std::max(ms(interval),std::min(cadence,50.0));
-                bool stressed=full>0||cpuSuperseded>1||deliveryStats.bufferStallMs>cadence||(captured&&meanTransfer>targetMs*1.5)||(pairCount&&meanPair>targetMs)||presentDrops>captured/2||(arrivals>=3&&captured*2<ready);
+                bool stressed=full>0||cpuSuperseded>1||deliveryStats.bufferStallMs>cadence||(captured&&meanTransfer>targetMs*1.5)||(pairCount&&meanPair>targetMs)||presentDrops>captured/2||(changed>=3&&captured*2<changed);
                 bool comfortable=captured/seconds>=800.0/targetMs&&pairCount>0&&meanTransfer<targetMs*0.75&&meanPair<targetMs*0.65&&presentDrops==0&&full==0&&deliveryFull==0;
                 poor=stressed?poor+1:0;good=comfortable?good+1:0;
                 int nextHeight=chosenHeight;
-                if(poor>=3)nextHeight=chosenHeight>720?720:540;
-                else if(good>=8)nextHeight=chosenHeight<720?720:1080;
+                if(poor>=3)nextHeight=next_transfer(chosenHeight,true,opt.transferHeight==-2);
+                else if(good>=8)nextHeight=next_transfer(chosenHeight,false,opt.transferHeight==-2);
                 if(nextHeight!=chosenHeight){chosenHeight=nextHeight;producer.set_height(chosenHeight);poor=good=0;std::cout<<"Adaptive transfer height "<<chosenHeight<<std::endl;}
             }
             HudSample hudData;hudData.capture=captured/seconds;hudData.generated=generated/seconds;hudData.present=presents/seconds;hudData.sourceUtil=ss.util;hudData.sourceTemp=ss.temp;hudData.fgUtil=fs.util;hudData.fgTemp=fs.temp;hudData.sourceBudget=sb>=0?sb*100:-1;hudData.fgBudget=fb>=0?fb*100:-1;hudData.transfer=bytes/seconds/1000000.0;hudData.gpu=gpuCount?gpuMs/gpuCount:-1;hudData.pair=pairCount?pair/pairCount:-1;hudData.width=w;hudData.height=h;hudData.quality=opt.quality;hudData.paused=paused;hud.update(hudData);
@@ -1448,7 +1504,10 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 metricsFile<<ms(end-start)/1000.0<<','<<metric.str()<<','<<avg(sourceSubmitMs,captured)<<','<<avg(backCopyMs,attempts)<<','<<avg(midpointCpuMs,fgAttempts)<<','<<avg(realCpuMs,realDispatches)
                     <<','<<gpuCount<<','<<gpuTimer.missed<<','<<gpuTimer.failed<<','<<gpuTimer.disjointCount<<','<<gpuTimer.pending_count()<<','<<completions.size()<<','<<full<<','<<stale<<','<<realAccepted<<','<<generated<<','<<realAbandoned<<','<<skipCapacity<<','<<skipRepeat<<','<<(forceBlocking?1:0)<<','<<(delivery?1:0)<<','<<deliveryFull<<','<<deliveryStats.stale<<','<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<','<<avg(deliveryPublishMs,deliveryPublished)<<','<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<','<<(delivery?delivery->inflight_ms():0.0)<<','<<(delivery?delivery->busy_slots():0)<<','<<(delivery?delivery->pending_output():0)<<','<<deliveryStats.bufferStalls<<','<<avg(deliveryStats.bufferStallMs,deliveryStats.bufferStalls)<<','<<deliveryStats.capacitySkips<<','<<deliveryStats.midRetries<<','<<(realAccepted?double(presents)/realAccepted:-1.0)<<','<<opt.multiplier<<','<<(delivery?(opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier)):(opt.multiplier==1?1u:2u))<<','<<ow<<','<<oh<<','<<(delivery&&(opt.enhance==1||(opt.enhance==2&&work.enhanced))?1:0)<<','<<(delivery?delivery->refresh_hz():0)<<','<<(delivery&&delivery->is_native()?1:0)<<','<<timestampSamples<<','<<producer.cadence_ms()<<','<<cpuSuperseded<<','<<memory.local<<','<<memory.nonlocal<<','<<memory.localBudget<<','<<memory.capacity<<','<<memory.resident<<','<<memory.shared<<','<<memory.evicted<<','<<(delivery?delivery->allocated_mib():-1)<<','<<deliveryStats.firstGenerated<<','<<deliveryStats.secondGenerated<<','<<deliveryStats.mutexMisses<<','<<deliveryStats.mutexMs<<','<<deliveryStats.producerMutexMisses<<','<<deliveryStats.producerMutexMs<<','<<deliveryStats.maxPollGapMs<<','<<deliveryStats.maxFenceAgeMs<<','<<deliveryStats.shedPairs
                     <<','<<fgAttempts<<','<<avoided<<','<<deliveryStats.deadlineMisses<<','<<deliveryStats.failedPhases
-                    <<','<<efficiency<<','<<(nativeMetrics?int(wasted):-1)<<','<<deliveryStats.p95()<<'\n';
+                    <<','<<efficiency<<','<<(nativeMetrics?int(wasted):-1)<<','<<deliveryStats.p95()
+                    <<','<<changed/seconds<<','<<suppressed<<','<<distinct.period<<','<<ageSkips<<','<<queueSkips<<','<<opt.pacing
+                    <<','<<deliveryStats.p95(99)<<','<<(nativeMetrics&&realAccepted?deliveryStats.realAge/realAccepted:-1.0)
+                    <<','<<deliveryStats.realDueMisses<<','<<deliveryStats.deadlineMisses-deliveryStats.realDueMisses<<'\n';
                 metricsFile.flush();
             }
             std::cout<<std::fixed<<std::setprecision(2)<<"PIPELINE wgcFps="<<arrivals/seconds<<" readyFps="<<ready/seconds<<" captureFps="<<captured/seconds
@@ -1458,8 +1517,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 <<" gpuSamples="<<gpuCount<<" gpuMissed="<<gpuTimer.missed<<" gpuFailed="<<gpuTimer.failed<<" gpuDisjoint="<<gpuTimer.disjointCount<<" gpuPending="<<gpuTimer.pending_count()<<" completionPending="<<completions.size()<<std::endl;
             if(delivery)std::cout<<"DELIVERY STATUS queueFullPolls="<<deliveryFull<<" published="<<deliveryPublished<<" workerPairs="<<deliveryStats.pairs<<" staleMidpoints="<<deliveryStats.stale<<" pairAgeMs="<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<" publishMs="<<avg(deliveryPublishMs,deliveryPublished)<<" outputFenceMs="<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<" presentInFlightMs="<<delivery->inflight_ms()<<" busySlots="<<delivery->busy_slots()<<" outputPending="<<delivery->pending_output()<<" outputBufferStalls="<<deliveryStats.bufferStalls<<" outputBufferStallMs="<<avg(deliveryStats.bufferStallMs,deliveryStats.bufferStalls)<<" midpointCapacitySkips="<<deliveryStats.capacitySkips<<" midpointCapacityWaits="<<deliveryStats.midRetries<<" mode="<<(opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier))<<" output="<<ow<<"x"<<oh<<" enhanced="<<(opt.enhance==1||(opt.enhance==2&&work.enhanced))<<std::endl;
             std::cout<<"MEMORY FG localMiB="<<memory.local<<" nonlocalMiB="<<memory.nonlocal<<" budgetMiB="<<memory.localBudget<<" capacityMiB="<<memory.capacity<<" resident/shared/evicted="<<memory.resident<<"/"<<memory.shared<<"/"<<memory.evicted<<" nativePoolMiB="<<(delivery?delivery->allocated_mib():-1)<<std::endl;
-            std::cout<<"FERMI STAGES sourceCadenceMs="<<producer.cadence_ms()<<" timestampSamples="<<timestampSamples<<" cpuSuperseded="<<cpuSuperseded<<" generated1="<<deliveryStats.firstGenerated<<" generated2="<<deliveryStats.secondGenerated<<" readerMutexMisses="<<deliveryStats.mutexMisses<<" readerMutexCallMs="<<deliveryStats.mutexMs<<" writerMutexMisses="<<deliveryStats.producerMutexMisses<<" writerMutexCallMs="<<deliveryStats.producerMutexMs<<std::endl;
-            avoided=0;cpuSuperseded=0;deliveryFull=deliveryPublished=0;deliveryPublishMs=0;
+            std::cout<<"FERMI STAGES distinctFps="<<changed/seconds<<" repeatsSuppressed="<<suppressed<<" generatedDeliveryPct="<<efficiency<<" sourceCadenceMs="<<producer.cadence_ms()<<" timestampSamples="<<timestampSamples<<" cpuSuperseded="<<cpuSuperseded<<" generated1="<<deliveryStats.firstGenerated<<" generated2="<<deliveryStats.secondGenerated<<" readerMutexMisses="<<deliveryStats.mutexMisses<<" readerMutexCallMs="<<deliveryStats.mutexMs<<" writerMutexMisses="<<deliveryStats.producerMutexMisses<<" writerMutexCallMs="<<deliveryStats.producerMutexMs<<std::endl;
+            changed=suppressed=ageSkips=queueSkips=0;avoided=0;cpuSuperseded=0;deliveryFull=deliveryPublished=0;deliveryPublishMs=0;
             gpuTimer.missed=gpuTimer.failed=gpuTimer.disjointCount=0;
             sourceSubmitMs=backCopyMs=midpointCpuMs=realCpuMs=0;realDispatches=0;
             if(trace.is_open()){trace.flush();if(presentId>=1000000){trace.close();std::cout<<"PRESENT TRACE capped at one million attempts; restart for further correlation."<<std::endl;}}
@@ -1472,8 +1531,10 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             captured=presents=dropped=generated=duplicates=cuts=gpuCount=0;transfer=pair=bytes=gpuMs=readbackMs=copyMs=uploadMs=presentMs=queueMs=0;presentDrops=attempts=0;lastLog=end;
         }
     }
+    bool targetGone=!IsWindow(src)&&!stop.stopped();
+    producer.request_stop();
     if(delivery){delivery->shutdown();delivery->check_failure();}
-    if(IsWindow(dest))DestroyWindow(dest);return 0;
+    if(IsWindow(dest))DestroyWindow(dest);return targetGone?42:0;
 }
 static int post_test(Gpu const& g){
     constexpr UINT w=64,h=32,ow=128,oh=64;

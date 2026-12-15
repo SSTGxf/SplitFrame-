@@ -4,10 +4,11 @@ struct DeliveryStats {
     unsigned accepted=0,midpoints=0,real=0,rejected=0,attempts=0,abandoned=0,realRejected=0,retries=0,stale=0,pairs=0,gpuWaits=0,capacitySkips=0,midRetries=0,bufferStalls=0;
     double maxPollGapMs=0,maxFenceAgeMs=0;unsigned shedPairs=0,deadlineMisses=0,failedPhases=0;
     std::vector<double> intervals;
-    double p95(){
+    double realAge=0;unsigned realDueMisses=0;
+    double p95(unsigned percentile=95){
         if(intervals.empty())return -1;
         std::sort(intervals.begin(),intervals.end());
-        return intervals[(intervals.size()*95-1)/100];
+        return intervals[(intervals.size()*percentile-1)/100];
     }
     double presentMs=0,copyMs=0,ageMs=0,gpuWaitMs=0,bufferStallMs=0;
     unsigned firstGenerated=0,secondGenerated=0,mutexMisses=0,producerMutexMisses=0;
@@ -92,6 +93,7 @@ class FrameDelivery {
     std::array<int,3> reservation{-1,-1,-1};
     bool native=false,nativeBlocking=false;
     Clock::time_point nativeLastAccepted=Clock::now()-1s,nativeMonitorCheck{},nativeBlockedAt{};
+    Clock::time_point nextSlot{};
     int64_t nativeRefreshUs=16667;
     std::ofstream nativeTrace;
     unsigned nativeCount()const{unsigned n=0;for(auto const& i:nativeImages)if(i.state)++n;return n;}
@@ -135,7 +137,8 @@ class FrameDelivery {
         if(i.epoch!=epoch.load()){if(real)++stats.abandoned;else ++stats.stale;native_retire(i);return;}
         bool newer=false;for(auto const& q:nativeImages)if(q.state==2&&q.source>i.source)newer=true;
         bool sync=opt.vsync&&!opt.fastLegacy;
-        auto spacing=std::chrono::microseconds(sync?nativeRefreshUs:1000);
+        // Allow bounded wake-up jitter without pushing every later slot back.
+        auto spacing=std::chrono::microseconds(sync?std::max<int64_t>(1000,nativeRefreshUs-1500):1000);
         auto due=std::max(i.due,nativeLastAccepted+spacing);
         // Compare with the usable slot, but never displace the associated real frame.
         auto late=std::chrono::duration_cast<std::chrono::microseconds>(now-due).count();
@@ -143,7 +146,8 @@ class FrameDelivery {
         if(!real)for(auto const& q:nativeImages)
             if(q.state==2&&!q.phase&&q.source==i.source&&now>=q.due)realDue=true;
         if(!real&&(now>=i.deadline||realDue||phase_expired(late,i.step,newer))){
-            ++stats.stale;++stats.deadlineMisses;native_retire(i);return;
+            ++stats.stale;++stats.deadlineMisses;if(realDue)++stats.realDueMisses;
+            native_retire(i);return;
         }
         if(now<due||!i.buffer.poll(fg))return;
         bool ready=!capacity||WaitForSingleObject(capacity,0)==WAIT_OBJECT_0;
@@ -173,9 +177,9 @@ class FrameDelivery {
             lastReturn=returned;
             // Blocking VSync already consumed part or all of this slot.
             nativeLastAccepted=sync?before:returned;++stats.accepted;
-            if(real)++stats.real;else{++stats.midpoints;if(i.phase==1)++stats.firstGenerated;else ++stats.secondGenerated;}
-            for(auto& q:nativeImages)if(q.state==2&&q.source==i.source&&native_order(q.phase)>native_order(i.phase))
-                q.due=std::max(q.due,nativeLastAccepted+std::chrono::microseconds(i.step));
+            if(real){++stats.real;stats.realAge+=ms(returned-i.capture);}else{++stats.midpoints;if(i.phase==1)++stats.firstGenerated;else ++stats.secondGenerated;}
+            // Keep the absolute deadlines assigned at publication. The spacing
+            // guard above still prevents back-to-back presents after a stall.
             native_retire(i);
         }else{
             ++stats.rejected;
@@ -390,6 +394,21 @@ public:
             if(i.state==2&&!i.phase&&i.due<=Clock::now())return true;
         return false;
     }
+    unsigned fit_phases(unsigned count,double periodMs)const{
+        if(!native||count<2)return count;
+        auto lead=std::max(0.0,ms(nextSlot-Clock::now()));
+        auto spacing=nativeRefreshUs/1000.0;
+        double budget=periodMs+(opt.pacing==2?spacing:opt.pacing==1?spacing*0.5:0.0);
+        while(count>1&&lead+(count-1)*spacing>budget)--count;
+        return count;
+    }
+    void trim_reservation(unsigned count){
+        if(!native)return;
+        for(UINT n=count-1;n+1<atlasPlanes;++n)if(reservation[n]>=0){
+            nativeImages[reservation[n]].state=0;
+            reservation[n]=-1;
+        }
+    }
     unsigned refresh_hz()const{return refreshHz.load();}
     UINT planes()const{return atlasPlanes;}
     unsigned busy_slots()const{if(native)return nativeCount();unsigned n=0;for(auto const& s:slots)if(s.state.load()!=0)++n;return n;}
@@ -401,12 +420,11 @@ public:
         done=false;worker=std::jthread([this](std::stop_token token){run(token);});}
     int reserve(unsigned wanted=3,bool automatic=false){
         if(native){
-            native_poll();
             unsigned queuedReal=0,free=0;
             for(auto const& i:nativeImages){if(i.state==2&&i.phase==0)++queuedReal;if(!i.state)++free;}
             wanted=std::min(wanted,atlasPlanes);
             unsigned count=native_admit(wanted,free,automatic);
-            if(queuedReal>=2||!count){
+            if(queuedReal>=(opt.pacing==0?1u:2u)||!count){
                 if(nativeBlockedAt==Clock::time_point{})nativeBlockedAt=Clock::now();return -1;
             }
             if(nativeBlockedAt!=Clock::time_point{}){++stats.bufferStalls;stats.bufferStallMs+=ms(Clock::now()-nativeBlockedAt);nativeBlockedAt={};}
@@ -449,7 +467,15 @@ public:
     void publish(int i,uint64_t source,uint64_t midpoint,uint64_t second,bool repeat,bool marker,int64_t half,Clock::time_point capture){
         if(native){
             auto now=Clock::now();unsigned count=1+(midpoint?1:0)+(second?1:0);
-            int64_t step=frame_step_us(half*2,count,nativeRefreshUs,opt.vsync&&!opt.fastLegacy);
+            using us=std::chrono::microseconds;
+            int64_t step=frame_step_us(half*2,count,nativeRefreshUs,true);
+            // Fractional generation alternates one- and two-image packets.
+            // A single image spends only one slot, never the whole source period.
+            auto anchor=std::max(now,nextSlot);
+            auto tail=anchor+us(step*(count-1));
+            nextSlot=tail+us(nativeRefreshUs);
+            if(count==1&&(!opt.vsync||opt.fastLegacy)&&half*2<nativeRefreshUs)nextSlot=now;
+            auto slack=us(opt.pacing==0?nativeRefreshUs:opt.pacing==1?nativeRefreshUs*2:nativeRefreshUs*3);
             for(UINT plane=0;plane<atlasPlanes;++plane){
                 bool real=plane==atlasPlanes-1;
                 uint64_t id=real?allocate_id():(plane==0?midpoint:second);
@@ -458,16 +484,16 @@ public:
                 if(!id){img.state=0;continue;}
                 img.phase=real?0:plane+1;img.source=source;img.id=id;img.epoch=epoch.load();img.repeat=repeat;img.marker=marker;img.retries=0;
                 img.capture=capture;img.published=now;img.step=step;
-                img.due=now+std::chrono::microseconds(step*(real?count-1:plane));
-                img.deadline=now+std::chrono::microseconds(std::max<int64_t>(100000,half*4));
+                img.due=real?tail:anchor+us(step*plane);
+                img.deadline=real?tail+slack:tail;
                 img.state=2;
             }
-            reservation.fill(-1);fg.ctx->Flush();++stats.pairs;stats.ageMs+=ms(now-capture);return;
+            reservation.fill(-1);if(!swap||anchor>now+1ms||capacity)fg.ctx->Flush();++stats.pairs;stats.ageMs+=ms(now-capture);return;
         }
         auto& s=slots[i];s.source=source;s.midpoint=midpoint;s.second=second;s.repeat=repeat;s.marker=marker;s.halfUs=half;s.capture=capture;s.published=Clock::now();s.epoch=epoch.load();
         fg.ctx->Flush();check_hresult(s.shared.writer->ReleaseSync(1));s.locked=false;s.state.store(2,std::memory_order_release);
     }
-    void set_visible(bool v){visible=v;++epoch;if(native&&!v){native_clear();lastReturn={};}}
+    void set_visible(bool v){visible=v;++epoch;if(native&&!v){native_clear();lastReturn={};nextSlot={};}}
     DeliveryStats take_stats(){std::lock_guard lock(mutex);auto result=stats;stats=DeliveryStats{};stats.blocking=result.blocking;return result;}
     void check_failure(){std::lock_guard lock(mutex);if(failure)std::rethrow_exception(failure);}
     // Exercises the actual native allocator, publication and retirement without
@@ -513,6 +539,19 @@ public:
             auto until=Clock::now()+10s;
             while(nativeCount()&&Clock::now()<until){native_poll();std::this_thread::sleep_for(1ms);}
             require(!nativeCount(),"Sparse pool failed to drain.");
+        }
+        for(unsigned phases:{1u,2u,3u}){
+            int slot=reserve(3,true);require(slot>=0,"Cannot reserve native triple.");
+            trim_reservation(phases);
+            require(admitted(3)==phases&&nativeCount()==phases&&reservation[2]>=0,"Phase trim changed real slot.");
+            require(prepare(slot,w,h),"Trimmed prepare failed.");
+            for(UINT j=0;j<phases-1;j++)copy_image(slot,input.get(),j);
+            copy_image(slot,input.get(),2);
+            publish(slot,9,phases>=2?allocate_id():0,phases==3?allocate_id():0,false,false,25000,Clock::now());
+            native_clear();
+            auto until=Clock::now()+10s;
+            while(nativeCount()&&Clock::now()<until){native_poll();std::this_thread::sleep_for(1ms);}
+            require(!nativeCount(),"Trimmed texture retirement failed.");
         }
         // Two real frames maximum, even with spare physical buffers.
         for(unsigned i=0;i<2;++i){int slot=reserve();require(slot>=0&&prepare(slot,w,h),"Native queue reservation failed.");copy_image(slot,input.get(),2);publish(slot,10+i,0,0,false,false,25000,Clock::now());}

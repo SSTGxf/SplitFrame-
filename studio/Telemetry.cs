@@ -19,9 +19,9 @@ internal sealed class TelemetrySession
     readonly string id=DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'",System.Globalization.CultureInfo.InvariantCulture)+"-"+Guid.NewGuid().ToString("N");
     int finished;
     internal TelemetrySession(string tracePath,object snapshot){trace=tracePath;settings=snapshot;}
-    internal void RecordDisplay(string label,double fps,double p95,int intervals){
-        if((label!="Game"&&label!="Mirage")||!double.IsFinite(fps)||!double.IsFinite(p95)||intervals<3)return;
-        CaptureLine(FormattableString.Invariant($"ETW {label} displayedFps={fps:F2} p95Ms={p95:F2} intervals={intervals}"));
+    internal void RecordDisplay(string label,double fps,double p95,int intervals,double p99=-1){
+        if((label!="Game"&&label!="Mirage")||!double.IsFinite(fps)||!double.IsFinite(p95)||!double.IsFinite(p99)||intervals<3)return;
+        CaptureLine(FormattableString.Invariant($"ETW {label} displayedFps={fps:F2} p95Ms={p95:F2} p99Ms={p99:F2} intervals={intervals}"));
     }
     internal void RecordError(string? line){
         if(string.IsNullOrWhiteSpace(line))return;
@@ -90,7 +90,7 @@ internal sealed class TelemetrySession
             }
             var ended=DateTimeOffset.UtcNow;
             File.WriteAllText(Path.Combine(tmp,"manifest.json"),JsonSerializer.Serialize(new{
-                schema=1,sessionId=id,version="0.5.1",startedUtc=started,endedUtc=ended,durationSeconds=(ended-started).TotalSeconds,
+                schema=1,sessionId=id,version="0.5.2",startedUtc=started,endedUtc=ended,durationSeconds=(ended-started).TotalSeconds,
                 exitCode,reason,settings,files
             },new JsonSerializerOptions{WriteIndented=true}));
             Directory.Move(tmp,final);return final;

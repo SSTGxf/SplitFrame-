@@ -173,3 +173,30 @@ static_assert(!phase_expired(16000,16000,false)&&phase_expired(24000,16000,false
 // Generated phases precede their associated real image; chronological source IDs win.
 constexpr unsigned native_order(unsigned phase){return phase?phase:3;}
 static_assert(native_order(1)<native_order(2)&&native_order(2)<native_order(0));
+
+// Intervals between changed inputs, independent of raw WGC events.
+struct DistinctCadence {
+    double period=0;
+    unsigned samples=0;
+    constexpr void observe(double delta){
+        if(delta<=0)return;
+        if(delta>250){period=0;samples=0;return;}
+        double weight=samples<8?1.0/(samples+1):0.125;
+        period+=(delta-period)*weight;
+        if(samples<8)++samples;
+    }
+};
+constexpr bool test_distinct_cadence(){
+    DistinctCadence c;RefreshBudget budget;
+    for(int i=0;i<4;i++){c.observe(1000.0/60);c.observe(2000.0/60);}
+    unsigned total=0;
+    for(int i=0;i<40;i++)total+=budget.choose(3,c.period,60,false);
+    c.observe(500);
+    return total==60&&c.samples==0&&c.period==0;
+}
+static_assert(test_distinct_cadence());
+constexpr int next_transfer(int current,bool down,bool allow360){
+    if(down)return current>720?720:current>540?540:allow360?360:540;
+    return current<540?540:current<720?720:1080;
+}
+static_assert(next_transfer(540,true,false)==540&&next_transfer(540,true,true)==360&&next_transfer(360,false,true)==540);

@@ -57,7 +57,8 @@ void Estimate(uint3 id : SV_DispatchThreadID) {
             int2 d=center+int2(dx,dy);
             if(any(abs(d)>radius))continue;
             float r=cost(origin,d,int(blockSize)/4);
-            float s=r+0.0002*float(abs(d.x)+abs(d.y));
+            // Stabilize near-ties when refining a coarse match.
+            float s=r+0.0002*float(abs(d.x)+abs(d.y))+0.0001*float(abs(dx)+abs(dy));
             if(s<score){score=s;residual=r;best=d;}
         }
     }
@@ -140,12 +141,29 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
             float4 b=nextImage.Load(int3(bounded(p+db),0));
             // Optional conservative occlusion heuristic, not an optical-flow visibility proof.
             if((padding.y&4u)!=0){
-                float disagreement=abs(luminance(a.rgb)-luminance(b.rgb));
+                float3 channelDelta=abs(a.rgb-b.rgb);
+                float disagreement=max(abs(luminance(a.rgb)-luminance(b.rgb)),
+                    0.60*max(channelDelta.r,max(channelDelta.g,channelDelta.b)));
+                // Preserve stationary high-contrast detail inside a moving block.
+                // Three samples must agree at the original pixel.
+                if((padding.y&8u)!=0 && any(d!=0)){
+                    float3 fixedNow=nextImage.Load(int3(p,0)).rgb;
+                    float3 fixedPrev=prevImage.Load(int3(p,0)).rgb;
+                    float3 fixedOld=historyImage.Load(int3(p,0)).rgb;
+                    float3 variation=max(abs(fixedNow-fixedPrev),abs(fixedOld-fixedPrev));
+                    float3 rightPixel=nextImage.Load(int3(bounded(p+int2(1,0)),0)).rgb;
+                    float3 belowPixel=nextImage.Load(int3(bounded(p+int2(0,1)),0)).rgb;
+                    float contrast=max(abs(luminance(rightPixel)-luminance(fixedNow)),
+                                       abs(luminance(belowPixel)-luminance(fixedNow)));
+                    if(all(variation<0.009)&&contrast>0.18){
+                        imageOut[id.xy]=tagged(fixedNow,p);return;
+                    }
+                }
                 if((padding.y&8u)!=0){
                     float3 older=historyImage.Load(int3(bounded(p-da-2*d),0)).rgb;
                     disagreement=max(disagreement,0.5*abs(luminance(older)-luminance(a.rgb)));
                 }
-                if(disagreement>0.22){float3 chosen=t<0.5?a.rgb:b.rgb;imageOut[id.xy]=tagged(chosen,p);return;}
+                if(disagreement>lerp(0.25,0.15,saturate(m.z/0.12))){float3 chosen=t<0.5?a.rgb:b.rgb;imageOut[id.xy]=tagged(chosen,p);return;}
             }
             imageOut[id.xy]=tagged(lerp(a,b,t).rgb,p);
             return;

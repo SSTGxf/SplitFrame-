@@ -1,4 +1,18 @@
-# SplitFrame Studio / Mirage v0.5.1 (experimental)
+# SplitFrame Studio / Mirage v0.5.2 (experimental)
+
+## v0.5.2 — Distinct input pacing
+
+Select the RX 5700 XT for capture and the GTX 570 for generation. Enable Fermi Native for the new pacing controls. The existing profile is preserved. Balanced is the default. Restart capture after changing settings.
+
+- Mirage compares full transferred pixels on matching fingerprints before uploading. Identical frames no longer replace a newer pending packet or occupy an output slot. The optional approximate dedupe switch can still remove sampled matches earlier. The cadence estimator uses timestamps of changed packets observed by the consumer. Changes lost before that point cannot be reconstructed. This is not the game's render FPS.
+- Native output uses absolute deadlines and skips work when the next presentation opportunity is too far away. Low Latency (CLI --pacing 0) allows one queued real frame and at most 2×. Balanced (1) and Smoothness (2) allow two real frames, with more timing slack for Smoothness. Texture preparation uses the chosen phase count. GPU completion is required before reuse.
+- Adaptive 540–1080p remains the default. Adaptive 360–1080p (--transfer-height -2) and fixed 360p trade detail for lower traffic. Enhanced processing refines near-ties and uses three-frame edge checks and color disagreement to reduce distortion. This is a heuristic, not HUD segmentation.
+- Resize invalidates queued old-size output. Studio attempts one reconnect to a replacement window of the same process and executable. Exit 42 indicates window loss. Driver failures are reported, not automatically reset.
+- Compare distinct_input_fps, exact_repeats_suppressed, generated_attempts, midpoint_accepted, native_delivery_pct and native_real_age_ms. Age ends at successful Present return and includes capture delay. The deadline counters distinguish real-frame priority from other expiration. P95/P99 submission intervals are separate from displayed intervals. Use Verify displayed FPS or Automatic display check for PresentMon evidence where available. Negative timing values indicate unavailable data.
+
+Physical throughput, latency, visual quality and game stability remain unverified.
+
+## v0.5.1 release notes
 
 ## v0.5.1 — Refresh-aware frame delivery
 
