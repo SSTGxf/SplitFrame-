@@ -6,6 +6,7 @@ internal static class DisplayEvidence
 {
     record Present(long Qpc,string Chain,bool Dropped,double Until,double Delta,double PresentDelta);
     record Trace(long Start,long End,long Id,string Kind,bool Accepted);
+    internal sealed record Correlation(int Rows,int Matched,int MidpointShown,int MidpointDropped,int RealShown,int RepeatShown,int ContentShown,int ContentUnique);
     static IEnumerable<Dictionary<string,string>> Read(string path)
     {
         using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite);
@@ -28,7 +29,7 @@ internal static class DisplayEvidence
         return a.Length<3?"unavailable":(1000/a.Average()).ToString("0.0",CultureInfo.InvariantCulture)+" FPS ("+a.Length+" intervals)";
     }
     static string Ms(double[] a)=>a.Length==0?"unavailable":a.OrderBy(x=>x).ElementAt((int)Math.Ceiling(a.Length*.95)-1).ToString("0.0",CultureInfo.InvariantCulture)+" ms";
-    public static string Analyze(string raw,string trace,int miragePid,int gamePid,Action<string,double,double,double,int>? record=null)
+    public static string Analyze(string raw,string trace,int miragePid,int gamePid,Action<string,double,double,double,int>? record=null,Action<Correlation>? correlate=null)
     {
         var map=new Dictionary<int,List<Present>>{{miragePid,new()},{gamePid,new()}};
         foreach(var row in Read(raw)){
@@ -88,6 +89,7 @@ internal static class DisplayEvidence
             }
             else if(Displayed(p)){if(t.Kind=="repeat")repeatShown++;else if(t.Kind=="real")realShown++;}
         }
+        correlate?.Invoke(new(mirage.Count,matched,midpointShown,midpointDropped,realShown,repeatShown,contentShown,contentUnique));
         rows.Add("QPC correlation: "+matched+"/"+mirage.Count+" ETW rows uniquely matched to accepted Mirage calls; "+ambiguous+" unmatched/ambiguous.");
         rows.Add("ETW-displayed correlated frames: "+realShown+" real, "+midpointShown+" midpoint submissions, "+repeatShown+" byte-identical source repeats; "+midpointDropped+" correlated midpoint drops.");
         rows.Add(contentShown==0?"Displayed midpoint content sampling unavailable — no sampled midpoint correlated with display.":"Displayed sampled midpoints with >=1% RGB pixels different from each endpoint: "+contentUnique+"/"+contentShown+" (marker region excluded).");

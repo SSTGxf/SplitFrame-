@@ -1,4 +1,8 @@
-# SplitFrame Studio / Mirage v0.5.3 (experimental)
+# SplitFrame Studio / Mirage v0.5.4 (display-delivery candidate)
+
+## v0.5.4 — Synchronized native delivery
+
+Native interpolation requests synchronized presentation unless explicitly using fast legacy mode. Separate production and retirement events allow ordered same-context copies without a CPU production-fence wait. A drained queue rebases its schedule after stalls. The dashboard distinguishes accepted submissions from a completed 20-second ETW measurement; numeric ETW correlation is included in opted-in telemetry. Automatic display checks default on for new preferences; existing settings are retained. WARP tests are not physical display proof. Validate displayed midpoint counts, pacing, and distinct content on real hardware before calling the release stable.
 
 ## v0.5.3 — Native output and synchronization candidate
 

@@ -60,7 +60,7 @@ public sealed class Preferences
     public bool MinimizeToTray {get;set;} = true;
     public bool StartWithWindows {get;set;}
     public bool TelemetryUpload {get;set;}
-    public bool AutoDisplayCheck {get;set;}
+    public bool AutoDisplayCheck {get;set;} = true;
 }
 internal sealed record Adapter(int Index,string Label,string Identity)
 {
@@ -104,6 +104,8 @@ internal sealed class Studio : Form
     string? sessionTrace;
     string displayVerification="Unavailable — run a 20-second display verification during gameplay.";
     bool verifying=false;
+    double? verifiedDisplayedFps;
+    string? verifiedDisplayAt;
     CancellationTokenSource? verificationCancel;
     WebView2? web;
     bool webReady=false;
@@ -305,7 +307,7 @@ internal sealed class Studio : Form
         }
         var payload=new{type="state",force,state=new{
             games=prefs.Games,selected=prefs.Selected,adapters=adapters.Select(a=>new{a.Index,a.Label,a.Identity,outputs=outputs.GetValueOrDefault(a.Index)??new List<string>()}),
-            windows,displayVerification,verifying,metric=metrics,captureHistory=captureHistory.ToArray(),presentHistory=presentHistory.ToArray(),hardware,log=log.Text,memoryEvidence,fermiEvidence,
+            windows,displayVerification,verifying,verifiedDisplayedFps,verifiedDisplayAt,metric=metrics,captureHistory=captureHistory.ToArray(),presentHistory=presentHistory.ToArray(),hardware,log=log.Text,memoryEvidence,fermiEvidence,
             running=worker!=null,diagnostic,activeGame=worker!=null&&!diagnostic?manualProfile?.Name:null,
             lastSessionGame=manualProfile?.Name,lastSessionQuality=manualProfile?.Quality,lastSampleAt=lastMetricAt?.ToLocalTime().ToString("HH:mm:ss"),
             telemetryFrozen=metrics.Length>0&&(worker==null||diagnostic),
@@ -677,13 +679,13 @@ internal sealed class Studio : Form
         }
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
-        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");args.AddRange(new[]{"--hud-scale",Math.Clamp(p.HudScale,50,150).ToString(),"--hud-opacity",Math.Clamp(p.HudOpacity,35,100).ToString(),"--hud-corner",Math.Clamp(p.HudCorner,0,3).ToString()});if(p.FastLegacy&&!p.ExperimentalPresent)args.Add("--fast-legacy");if(p.Dedupe)args.Add("--dedupe");if(p.DynamicUpload)args.Add("--dynamic-upload");if(p.BlockingPresent)args.Add("--blocking-present");if(p.SerialDelivery)args.Add("--serial-delivery");if(p.FermiNative&&!p.SerialDelivery)args.Add("--fermi-native");if(p.FermiCache)args.Add("--fermi-cache");if(p.BlendFallback)args.Add("--blend-fallback");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--pacing",Math.Clamp(p.Pacing,0,2).ToString(),"--transfer-height",p.TransferHeight.ToString(),"--multiplier",Math.Clamp(p.Mult,0,3).ToString(),"--output-height",p.OutputHeight.ToString(),"--enhance",Math.Clamp(p.Enhance,0,2).ToString()});
+        if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync||(p.FermiNative&&!p.SerialDelivery&&p.Mult!=1&&!p.FastLegacy))args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");args.AddRange(new[]{"--hud-scale",Math.Clamp(p.HudScale,50,150).ToString(),"--hud-opacity",Math.Clamp(p.HudOpacity,35,100).ToString(),"--hud-corner",Math.Clamp(p.HudCorner,0,3).ToString()});if(p.FastLegacy&&!p.ExperimentalPresent)args.Add("--fast-legacy");if(p.Dedupe)args.Add("--dedupe");if(p.DynamicUpload)args.Add("--dynamic-upload");if(p.BlockingPresent)args.Add("--blocking-present");if(p.SerialDelivery)args.Add("--serial-delivery");if(p.FermiNative&&!p.SerialDelivery)args.Add("--fermi-native");if(p.FermiCache)args.Add("--fermi-cache");if(p.BlendFallback)args.Add("--blend-fallback");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--pacing",Math.Clamp(p.Pacing,0,2).ToString(),"--transfer-height",p.TransferHeight.ToString(),"--multiplier",Math.Clamp(p.Mult,0,3).ToString(),"--output-height",p.OutputHeight.ToString(),"--enhance",Math.Clamp(p.Enhance,0,2).ToString()});
         ++launchGeneration;runningProfile=p;runningHandle=w.Handle;recoveryUsed=recovered;
         targetPid=w.Pid;manualProfile=new Profile{Name=p.Name,Quality=p.Quality,Exe=w.Exe};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";memoryEvidence=fermiEvidence="";lastMetricAt=null;UpdateMetrics(null);
         csv.Add("utc,captured_consumed_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height,wgc_arrivals_fps,source_ready_fps");
         try{
             string eventName=@"Local\SplitFrame.Stop."+Guid.NewGuid().ToString("N");
-            sessionTrace=null;
+            sessionTrace=null;verifiedDisplayedFps=null;verifiedDisplayAt=null;
             displayVerification="Unavailable — run a 20-second display verification during gameplay.";
             try{
                 var dir=Path.Combine(root,"verification",Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
@@ -692,7 +694,7 @@ internal sealed class Studio : Form
                 if(prefs.TelemetryUpload){
                     activeTelemetry=new TelemetrySession(sessionTrace,new{
                         game=Path.GetFileName(w.Exe),source=adapters.FirstOrDefault(a=>a.Index==s)?.Label,fg=adapters.FirstOrDefault(a=>a.Index==f)?.Label,
-                        p.Quality,p.Mult,p.Pacing,p.OutputHeight,p.Enhance,p.Cap,p.TransferHeight,p.Fullscreen,p.Overlay,p.Vsync,p.ExperimentalPresent,p.FastLegacy,p.Dedupe,
+                        p.Quality,p.Mult,p.Pacing,p.OutputHeight,p.Enhance,p.Cap,p.TransferHeight,p.Fullscreen,p.Overlay,p.Vsync,p.ExperimentalPresent,EffectiveVsync=(!p.ExperimentalPresent||p.Vsync||(p.FermiNative&&!p.SerialDelivery&&p.Mult!=1&&!p.FastLegacy))&&!(p.FastLegacy&&!p.ExperimentalPresent),p.FastLegacy,p.Dedupe,
                         p.DynamicUpload,p.BlockingPresent,p.SerialDelivery,p.FermiNative,p.FermiCache,p.BlendFallback
                     });
                 }
@@ -763,14 +765,16 @@ internal sealed class Studio : Form
                 await Task.Delay(1500,cancel.Token);
                 if(worker!=running||sessionTrace!=trace)throw new InvalidOperationException("Mirage session changed during capture.");
                 var samples=new List<(string Label,double Fps,double P95,double P99,int Count)>();
+                DisplayEvidence.Correlation? correlation=null;
                 var result=await Task.Run(()=>DisplayEvidence.Analyze(raw,trace,mid,gid,
-                    (label,fps,p95,p99,n)=>samples.Add((label,fps,p95,p99,n))),cancel.Token);
+                    (label,fps,p95,p99,n)=>samples.Add((label,fps,p95,p99,n)),c=>correlation=c),cancel.Token);
                 if(worker!=running||sessionTrace!=trace)return;
-                foreach(var sample in samples)activeTelemetry?.RecordDisplay(sample.Label,sample.Fps,sample.P95,sample.Count,sample.P99);
+                foreach(var sample in samples){activeTelemetry?.RecordDisplay(sample.Label,sample.Fps,sample.P95,sample.Count,sample.P99);if(sample.Label=="Mirage"){verifiedDisplayedFps=sample.Fps;verifiedDisplayAt=DateTime.Now.ToString("HH:mm:ss");}}
+                if(correlation!=null)activeTelemetry?.RecordCorrelation(correlation.Rows,correlation.Matched,correlation.MidpointShown,correlation.MidpointDropped,correlation.RealShown,correlation.RepeatShown,correlation.ContentShown,correlation.ContentUnique);
                 File.WriteAllText(Path.Combine(folder,"summary.txt"),result);
                 displayVerification=result;Append(result);Append("Display evidence: "+folder);
             }finally{if(!proc.HasExited){try{proc.Kill(true);await proc.WaitForExitAsync();}catch(InvalidOperationException){}}}
-        }catch(Exception e){displayVerification="Unavailable — "+e.Message;Append(displayVerification);}
+        }catch(Exception e){if(worker==running){displayVerification="Unavailable — "+e.Message;Append(displayVerification);activeTelemetry?.CaptureLine("ETW verification unavailable");}}
         finally{verificationCancel=null;verifying=false;PushWeb(true);}
     }
     async Task RecoverWindow(Profile profile,int pid,long oldHandle,int generation)

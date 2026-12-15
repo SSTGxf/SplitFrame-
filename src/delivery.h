@@ -90,7 +90,10 @@ class FrameDelivery {
         DeliveryOutputBuffer buffer;
         unsigned state=0,phase=0,retries=0;
         uint64_t source=0,id=0,epoch=0;
-        bool repeat=false,marker=false,retiringProduction=false;
+        bool repeat=false,marker=false;
+        com_ptr<ID3D11Query> productionFence;
+        bool productionPending=false;
+        Clock::time_point productionAt{};
         Clock::time_point capture{},published{},due{},deadline{};
         int64_t step=0;
     };
@@ -114,13 +117,20 @@ class FrameDelivery {
         if(previousPoll!=Clock::time_point{})stats.maxPollGapMs=std::max(stats.maxPollGapMs,ms(tick-previousPoll));
         previousPoll=tick;
         bool oldPending=false;
-        for(auto& i:nativeImages)if((i.state==2||i.state==3)&&i.buffer.pending){
-            if(i.buffer.poll(fg)){
-                double age=ms(Clock::now()-i.buffer.submitted);
-                if(i.retiringProduction){stats.productionMs+=age;++stats.productionSamples;i.retiringProduction=false;}
-                else{stats.maxFenceAgeMs=std::max(stats.maxFenceAgeMs,age);stats.gpuWaitMs+=age;++stats.gpuWaits;}
-                if(i.state==3)i.state=0;
-            }else if(tick-i.buffer.submitted>std::chrono::microseconds(2*nativeRefreshUs))oldPending=true;
+        for(auto& i:nativeImages)if(i.state==2||i.state==3){
+            if(i.productionPending){
+                BOOL complete=FALSE;auto hr=fg.ctx->GetData(i.productionFence.get(),&complete,sizeof(complete),D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                check_hresult(hr);
+                if(hr==S_OK&&complete){stats.productionMs+=ms(Clock::now()-i.productionAt);++stats.productionSamples;i.productionPending=false;}
+                else if(tick-i.productionAt>std::chrono::microseconds(2*nativeRefreshUs))oldPending=true;
+            }
+            if(i.buffer.pending){
+                if(i.buffer.poll(fg)){
+                    double age=ms(Clock::now()-i.buffer.submitted);
+                    stats.maxFenceAgeMs=std::max(stats.maxFenceAgeMs,age);stats.gpuWaitMs+=age;++stats.gpuWaits;
+                }else if(tick-i.buffer.submitted>std::chrono::microseconds(2*nativeRefreshUs))oldPending=true;
+            }
+            if(i.state==3&&!i.productionPending&&!i.buffer.pending)i.state=0;
         }
         // A long-lived event can reflect driver submission batching or GPU scheduling.
         // Bound explicit recovery flushes instead of flushing every polling iteration.
@@ -129,7 +139,11 @@ class FrameDelivery {
     void native_retire(NativeImage& i){
         // End is issued immediately after the last texture read/write, BEFORE Present.
         // On skipped frames it follows the producer copy already queued on this context.
-        if(!i.buffer.pending){i.buffer.submit(fg);flushRetired=true;}i.state=3;
+        // Skipped images have no additional reader; their production event is enough.
+        // Accepted or rejected copies retain their independent retirement event.
+        i.state=3;
+        if(i.buffer.pending||i.productionPending)flushRetired=true;
+        else i.state=0;
     }
     void native_clear(){
         for(auto& i:nativeImages)if(i.state==2){if(i.phase)++stats.stale;else ++stats.abandoned;native_retire(i);}
@@ -154,7 +168,7 @@ class FrameDelivery {
         bool newer=false;for(auto const& q:nativeImages)if(q.state==2&&q.source>i.source)newer=true;
         bool sync=opt.vsync&&!opt.fastLegacy;
         // Allow bounded wake-up jitter without pushing every later slot back.
-        auto spacing=std::chrono::microseconds(sync?std::max<int64_t>(1000,nativeRefreshUs-1500):1000);
+        auto spacing=std::chrono::microseconds(native_spacing_us(nativeRefreshUs,sync));
         auto due=std::max(i.due,nativeLastAccepted+spacing);
         // Compare with the usable slot, but never displace the associated real frame.
         auto late=std::chrono::duration_cast<std::chrono::microseconds>(now-due).count();
@@ -167,7 +181,8 @@ class FrameDelivery {
         }
         if(now<due)return;
         if(i.buffer.pending){
-            // An unsignaled production/retry fence must never cause a blocking copy.
+            // Only an earlier rejected copy blocks retry. Production and the next copy
+            // share one ordered immediate context; CPU waiting for production is unnecessary.
             // Retire an expired real only if a newer real can replace it.
             if(real&&newer&&now>=i.deadline){++stats.abandoned;native_retire(i);}
             return;
@@ -197,8 +212,9 @@ class FrameDelivery {
             if(lastReturn!=Clock::time_point{}&&stats.intervals.size()<4096)
                 stats.intervals.push_back(ms(returned-lastReturn));
             lastReturn=returned;
-            // Blocking VSync already consumed part or all of this slot.
-            nativeLastAccepted=sync?before:returned;++stats.accepted;
+            // Space accepted submissions even after a driver stall; the waitable chain
+            // remains the final capacity gate.
+            nativeLastAccepted=returned;++stats.accepted;
             if(real){++stats.real;stats.realAge+=ms(returned-i.capture);}else{++stats.midpoints;if(i.phase==1)++stats.firstGenerated;else ++stats.secondGenerated;}
             // Keep the absolute deadlines assigned at publication. The spacing
             // guard above still prevents back-to-back presents after a stall.
@@ -381,7 +397,7 @@ public:
         native=o.fermiNative;nativeBlocking=o.blockingPresent;
         if(native){
             budget_guard(fg,UINT64(w)*h*4*nativeImages.size());
-            for(auto& i:nativeImages)i.buffer.init(fg);
+            for(auto& i:nativeImages){i.buffer.init(fg);D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};check_hresult(fg.dev->CreateQuery(&q,i.productionFence.put()));}
             stats.blocking=nativeBlocking;return;
         }
         budget_guard(fg,UINT64(w)*h*4*atlasPlanes*4);
@@ -402,7 +418,7 @@ public:
     double inflight_ms()const{auto t=presentStarted.load();return t?double(std::max<int64_t>(0,monotonic_us()-t))/1000.0:0.0;}
     bool is_native()const{return native;}
     void tick(){if(native)native_tick();}
-    unsigned pending_output()const{if(native){unsigned n=0;for(auto const& i:nativeImages)if(i.buffer.pending)++n;return n;}return outputPending.load();}
+    unsigned pending_output()const{if(native){unsigned n=0;for(auto const& i:nativeImages)if(i.buffer.pending||i.productionPending)++n;return n;}return outputPending.load();}
     double allocated_mib()const{
         if(!native)return -1;
         uint64_t bytes=0;for(auto const& i:nativeImages)if(i.buffer.image)bytes+=UINT64(i.buffer.w)*i.buffer.h*4;
@@ -421,8 +437,9 @@ public:
         if(!native||count<2)return count;
         auto now=Clock::now();
         auto limit=std::chrono::microseconds(2*nativeRefreshUs);
-        for(auto const& i:nativeImages)if(i.state&&i.buffer.pending&&now-i.buffer.submitted>limit)return 1;
-        auto lead=std::max(0.0,ms(nextSlot-now));
+        bool queued=false;
+        for(auto const& i:nativeImages){if(i.state==2)queued=true;if(i.state&&i.buffer.pending&&now-i.buffer.submitted>limit)return 1;}
+        auto lead=queued?std::max(0.0,ms(nextSlot-now)):0.0;
         auto spacing=nativeRefreshUs/1000.0;
         double budget=periodMs+(opt.pacing==2?spacing:opt.pacing==1?spacing*0.5:0.0);
         while(count>1&&lead+(count-1)*spacing>budget)--count;
@@ -501,7 +518,8 @@ public:
             int64_t step=frame_step_us(half*2,count,nativeRefreshUs,true);
             // Fractional generation alternates one- and two-image packets.
             // A single image spends only one slot, never the whole source period.
-            auto anchor=std::max(now,nextSlot);
+            bool queued=false;for(auto const& image:nativeImages)if(image.state==2)queued=true;
+            auto anchor=Clock::time_point(std::chrono::duration_cast<Clock::duration>(us(native_anchor_us(std::chrono::duration_cast<us>(now.time_since_epoch()).count(),std::chrono::duration_cast<us>(nextSlot.time_since_epoch()).count(),queued))));
             auto tail=anchor+us(step*(count-1));
             nextSlot=tail+us(nativeRefreshUs);
             if(count==1&&(!opt.vsync||opt.fastLegacy)&&half*2<nativeRefreshUs)nextSlot=now;
@@ -512,12 +530,13 @@ public:
                 if(reservation[plane]<0){require(!id,"Missing reserved phase.");continue;}
                 auto& img=nativeImages[reservation[plane]];
                 if(!id){img.state=0;continue;}
-                img.retiringProduction=true;img.phase=real?0:plane+1;img.source=source;img.id=id;img.epoch=epoch.load();img.repeat=repeat;img.marker=marker;img.retries=0;
+                require(!img.productionPending&&!img.buffer.pending,"Native image reused before GPU retirement.");img.phase=real?0:plane+1;img.source=source;img.id=id;img.epoch=epoch.load();img.repeat=repeat;img.marker=marker;img.retries=0;
                 img.capture=capture;img.published=now;img.step=step;
                 img.due=real?tail:anchor+us(step*plane);
                 img.deadline=real?tail+slack:tail;
-                // Fence the production write before handing the image to Present.
-                img.buffer.submit(fg);img.state=2;
+                // Production is measured independently. The immediate context guarantees
+                // write -> backbuffer copy ordering without waiting for this event on CPU.
+                fg.ctx->End(img.productionFence.get());img.productionAt=Clock::now();img.productionPending=true;img.state=2;
             }
             reservation.fill(-1);flush_native();++stats.pairs;stats.ageMs+=ms(now-capture);return;
         }
@@ -525,7 +544,7 @@ public:
         fg.ctx->Flush();check_hresult(s.shared.writer->ReleaseSync(1));s.locked=false;s.state.store(2,std::memory_order_release);
     }
     void set_visible(bool v){visible=v;++epoch;if(native&&!v){native_clear();lastReturn={};nextSlot={};}}
-    DeliveryStats take_stats(){std::lock_guard lock(mutex);auto result=stats;stats=DeliveryStats{};stats.blocking=result.blocking;return result;}
+    DeliveryStats take_stats(){if(native&&nativeTrace.is_open())nativeTrace.flush();std::lock_guard lock(mutex);auto result=stats;stats=DeliveryStats{};stats.blocking=result.blocking;return result;}
     void check_failure(){std::lock_guard lock(mutex);if(failure)std::rethrow_exception(failure);}
     // Exercises the actual native allocator, publication and retirement without
     // relying on desktop composition or a physical display in CI.

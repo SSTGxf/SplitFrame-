@@ -23,6 +23,9 @@ internal sealed class TelemetrySession
         if((label!="Game"&&label!="Mirage")||!double.IsFinite(fps)||!double.IsFinite(p95)||!double.IsFinite(p99)||intervals<3)return;
         CaptureLine(FormattableString.Invariant($"ETW {label} displayedFps={fps:F2} p95Ms={p95:F2} p99Ms={p99:F2} intervals={intervals}"));
     }
+    internal void RecordCorrelation(int rows,int matched,int midpointShown,int midpointDropped,int realShown,int repeatShown,int contentShown,int contentUnique){
+        CaptureLine(FormattableString.Invariant($"ETW correlation rows={rows} matched={matched} midpointShown={midpointShown} midpointDropped={midpointDropped} realShown={realShown} repeatShown={repeatShown} contentShown={contentShown} contentUnique={contentUnique}"));
+    }
     internal void RecordError(string? line){
         if(string.IsNullOrWhiteSpace(line))return;
         // Never upload arbitrary stderr, driver text, filenames or window titles.
@@ -90,7 +93,7 @@ internal sealed class TelemetrySession
             }
             var ended=DateTimeOffset.UtcNow;
             File.WriteAllText(Path.Combine(tmp,"manifest.json"),JsonSerializer.Serialize(new{
-                schema=1,sessionId=id,version="0.5.3",startedUtc=started,endedUtc=ended,durationSeconds=(ended-started).TotalSeconds,
+                schema=1,sessionId=id,version="0.5.4",startedUtc=started,endedUtc=ended,durationSeconds=(ended-started).TotalSeconds,
                 exitCode,reason,settings,files
             },new JsonSerializerOptions{WriteIndented=true}));
             Directory.Move(tmp,final);return final;

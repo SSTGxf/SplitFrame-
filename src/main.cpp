@@ -731,6 +731,7 @@ static Options parse(int argc,wchar_t** argv) {
     require(!o.warp||o.test||o.benchmark||o.scaleTest||o.fabricBenchmark||o.outputBufferTest||o.postTest||o.nativeTest,"WARP is diagnostic only.");
     require(!(o.fermiNative&&o.serialDelivery),"Choose Fermi Native or serial compatibility, not both.");
     require(o.title.empty()||!o.automatic,"Choose --window or --auto, not both.");
+    if(o.fermiNative&&o.multiplier!=1&&!o.fastLegacy)o.vsync=true;
     return o;
 }
 struct Search { std::wstring query; std::vector<HWND> matches; };

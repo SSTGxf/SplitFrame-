@@ -170,6 +170,23 @@ constexpr bool phase_expired(int64_t lateUs,int64_t stepUs,bool newer){
 static_assert(!phase_expired(9000,16000,true)&&phase_expired(16000,16000,true));
 static_assert(!phase_expired(16000,16000,false)&&phase_expired(24000,16000,false));
 
+// Rebase after a drained queue. Never carry time debt into an independent packet.
+constexpr int64_t native_anchor_us(int64_t now,int64_t next,bool queued){
+    return queued&&next>now?next:now;
+}
+constexpr int64_t native_spacing_us(int64_t refresh,bool sync){
+    return sync?(refresh>1000?refresh-1000:1000):1000;
+}
+constexpr bool native_recovery_test(){
+    for(int64_t stall=25000;stall<=200000;stall*=2){
+        auto now=1000000+stall;
+        if(native_anchor_us(now,now+50000,false)!=now)return false;
+        if(native_anchor_us(now,now+50000,true)!=now+50000)return false;
+        if(native_anchor_us(now,1000000,true)!=now)return false;
+    }
+    return native_spacing_us(16667,true)==15667;
+}
+static_assert(native_recovery_test());
 // Generated phases precede their associated real image; chronological source IDs win.
 constexpr unsigned native_order(unsigned phase){return phase?phase:3;}
 static_assert(native_order(1)<native_order(2)&&native_order(2)<native_order(0));
