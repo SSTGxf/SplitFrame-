@@ -297,20 +297,21 @@ struct Pipeline {
         fg.ctx->CSSetUnorderedAccessViews(0,2,u,nullptr);
         fg.ctx->CSSetShader(nullptr,nullptr,0);
     }
-    void generate(int prev,int next,bool midpoint,UINT marker=0) {
-        UINT config[8]{w,h,midpoint?1u:0u,quality,block,marker,blendFallback?1u:0u,0};
+    void generate(int prev,int next,bool midpoint,UINT marker=0,UINT phase=0,bool reuseMotion=false) {
+        require(phase<=2&&(!reuseMotion||midpoint),"Invalid temporal phase.");
+        UINT config[8]{w,h,midpoint?1u:0u,quality,block,marker,blendFallback?1u:0u,phase};
         fg.ctx->UpdateSubresource(constants.get(),0,nullptr,config,0,0);
         ID3D11Buffer* c=constants.get(); fg.ctx->CSSetConstantBuffers(0,1,&c);
         ID3D11ShaderResourceView* in[3]{input[prev].get(),input[next].get(),nullptr};
-        if(midpoint) {
+        if(midpoint&&!reuseMotion) {
             ID3D11UnorderedAccessView* o=motionWrite.get();
             fg.ctx->CSSetShaderResources(0,2,in); fg.ctx->CSSetUnorderedAccessViews(0,1,&o,nullptr);
             bool fast=fastKernel&&quality==0&&block==32;
             fg.ctx->CSSetShader(fast?estimateFast.get():estimate.get(),nullptr,0);
             const UINT groupY=fast?4u:8u;
             fg.ctx->Dispatch(((w+block-1)/block+7)/8,((h+block-1)/block+groupY-1)/groupY,1); clear();
-            in[2]=motionView.get();
         }
+        if(midpoint)in[2]=motionView.get();
         ID3D11UnorderedAccessView* o=resultWrite.get();
         fg.ctx->CSSetShaderResources(0,3,in); fg.ctx->CSSetUnorderedAccessViews(1,1,&o,nullptr);
         fg.ctx->CSSetShader(interpolate.get(),nullptr,0);
@@ -526,6 +527,21 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
         require(match,"Performance estimator output diverged from generic estimator.");
         std::cout<<"Performance estimator / generic output parity passed.\n";
         p.fastKernel=true;
+        for(UINT phase:{1u,2u}){
+            p.generate(0,1,true,0,phase,true);
+            f.ctx->CopyResource(read.get(),p.result.get());
+            check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));
+            size_t correct=0,tested=0;int shift=phase==1?3:5;
+            for(UINT y=16;y<H-16;++y)for(UINT x=16;x<W-16;++x){
+                auto v=static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch+x*4;
+                int expected=pattern(int(x)-shift,int(y));
+                if(std::abs(int(v[0])-expected)<=1&&std::abs(int(v[1])-expected)<=1&&std::abs(int(v[2])-expected)<=1&&v[3]==255)++correct;
+                ++tested;
+            }
+            f.ctx->Unmap(read.get(),0);
+            require(tested&&double(correct)/double(tested)>=0.95,"Reused-motion temporal phase regression.");
+        }
+        std::cout<<"One-third and two-thirds motion reuse passed (diagnostic only).\n";
         for(size_t i=0;i<pixels.size();i+=4){pixels[i]=17;pixels[i+1]=101;pixels[i+2]=231;pixels[i+3]=77;}
         p.upload_cpu(pixels.data(),1);p.generate(1,1,false);
         f.ctx->CopyResource(read.get(),p.result.get());
@@ -771,8 +787,10 @@ class CaptureProducer {
                         auto surface=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
                         com_ptr<ID3D11Texture2D> tex;check_hresult(surface->GetInterface(__uuidof(ID3D11Texture2D),tex.put_void()));
                         auto spacing=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(admission.spacing(ms(interval))));
-                        if(ring->enqueue(tex.get(),now)){next=now+spacing;}
-                        else {++skipped;++ringFull;admission.full();next=now+spacing;}
+                        if(ring->enqueue(tex.get(),now)){
+                            if(admission.pressure||spacing>interval||next<now-interval)next=now+spacing;
+                            else {next+=spacing;if(next<now)next=now;}
+                        }else {++skipped;++ringFull;admission.full();next=now+spacing;}
                     }else ++skipped;
                     frame.Close();
                 }
@@ -943,7 +961,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     if(!opt.tracePath.empty()){
         auto path=std::filesystem::path(opt.tracePath);path+=L".metrics.csv";
         metricsFile.open(path,std::ios::out|std::ios::trunc);
-        if(metricsFile.is_open())metricsFile<<"elapsed_s,captured_fps,midpoint_present_fps,present_accepted_fps,skipped,probable_duplicates,cuts,capture_to_upload_ms,pair_wall_ms,payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_budget_pct,fg_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,width,height,wgc_arrivals_fps,source_ready_fps,source_submit_ms,backbuffer_copy_call_ms,midpoint_cpu_submit_ms,real_cpu_submit_ms,gpu_timer_samples,gpu_timer_missed,gpu_timer_failed,gpu_timer_disjoint,gpu_timer_pending,completion_pending,staging_full,staging_superseded,real_accepted,midpoint_accepted,real_abandoned,skip_capacity,skip_repeat,blocking_present,delivery_worker,delivery_queue_full,delivery_stale_midpoints,delivery_pair_age_ms,delivery_publish_ms,delivery_gpu_wait_ms,delivery_present_inflight_ms,delivery_slots_busy\n";
+        if(metricsFile.is_open())metricsFile<<"elapsed_s,captured_fps,midpoint_present_fps,present_accepted_fps,skipped,probable_duplicates,cuts,capture_to_upload_ms,pair_wall_ms,payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_budget_pct,fg_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,width,height,wgc_arrivals_fps,source_ready_fps,source_submit_ms,backbuffer_copy_call_ms,midpoint_cpu_submit_ms,real_cpu_submit_ms,gpu_timer_samples,gpu_timer_missed,gpu_timer_failed,gpu_timer_disjoint,gpu_timer_pending,completion_pending,staging_full,staging_superseded,real_accepted,midpoint_accepted,real_abandoned,skip_capacity,skip_repeat,blocking_present,delivery_worker,delivery_queue_full,delivery_stale_midpoints,delivery_pair_age_ms,delivery_publish_ms,delivery_gpu_wait_ms,delivery_present_inflight_ms,delivery_slots_busy,delivery_output_pending,delivery_buffer_stalls,delivery_buffer_stall_ms,delivery_capacity_skips,delivery_mid_capacity_waits,accepted_multiplier\n";
         else std::cout<<"WARNING: persistent metrics unavailable."<<std::endl;
     }
     struct ContentProbe {
@@ -1186,7 +1204,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto avg=[](double sum,unsigned count){return count?sum/count:-1.0;};
             if(metricsFile.is_open()){
                 metricsFile<<ms(end-start)/1000.0<<','<<metric.str()<<','<<avg(sourceSubmitMs,captured)<<','<<avg(backCopyMs,attempts)<<','<<avg(midpointCpuMs,fgAttempts)<<','<<avg(realCpuMs,realDispatches)
-                    <<','<<gpuCount<<','<<gpuTimer.missed<<','<<gpuTimer.failed<<','<<gpuTimer.disjointCount<<','<<gpuTimer.pending_count()<<','<<completions.size()<<','<<full<<','<<stale<<','<<realAccepted<<','<<generated<<','<<realAbandoned<<','<<skipCapacity<<','<<skipRepeat<<','<<(forceBlocking?1:0)<<','<<(delivery?1:0)<<','<<deliveryFull<<','<<deliveryStats.stale<<','<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<','<<avg(deliveryPublishMs,deliveryPublished)<<','<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<','<<(delivery?delivery->inflight_ms():0.0)<<','<<(delivery?delivery->busy_slots():0)<<'\n';
+                    <<','<<gpuCount<<','<<gpuTimer.missed<<','<<gpuTimer.failed<<','<<gpuTimer.disjointCount<<','<<gpuTimer.pending_count()<<','<<completions.size()<<','<<full<<','<<stale<<','<<realAccepted<<','<<generated<<','<<realAbandoned<<','<<skipCapacity<<','<<skipRepeat<<','<<(forceBlocking?1:0)<<','<<(delivery?1:0)<<','<<deliveryFull<<','<<deliveryStats.stale<<','<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<','<<avg(deliveryPublishMs,deliveryPublished)<<','<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<','<<(delivery?delivery->inflight_ms():0.0)<<','<<(delivery?delivery->busy_slots():0)<<','<<(delivery?delivery->pending_output():0)<<','<<deliveryStats.bufferStalls<<','<<avg(deliveryStats.bufferStallMs,deliveryStats.bufferStalls)<<','<<deliveryStats.capacitySkips<<','<<deliveryStats.midRetries<<','<<(realAccepted?double(presents)/realAccepted:-1.0)<<'\n';
                 metricsFile.flush();
             }
             std::cout<<std::fixed<<std::setprecision(2)<<"PIPELINE wgcFps="<<arrivals/seconds<<" readyFps="<<ready/seconds<<" captureFps="<<captured/seconds
@@ -1194,7 +1212,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 <<" handoffMs="<<avg(queueMs,captured)<<" midpointCpuMs="<<avg(midpointCpuMs,fgAttempts)<<" realCpuMs="<<avg(realCpuMs,realDispatches)<<" gpuMs="<<avg(gpuMs,gpuCount)
                 <<" backCopyMs="<<avg(backCopyMs,attempts)<<" presentMs="<<avg(presentMs,attempts)<<" pairMs="<<avg(pair,pairCount)
                 <<" gpuSamples="<<gpuCount<<" gpuMissed="<<gpuTimer.missed<<" gpuFailed="<<gpuTimer.failed<<" gpuDisjoint="<<gpuTimer.disjointCount<<" gpuPending="<<gpuTimer.pending_count()<<" completionPending="<<completions.size()<<std::endl;
-            if(delivery)std::cout<<"DELIVERY STATUS queueFullPolls="<<deliveryFull<<" published="<<deliveryPublished<<" workerPairs="<<deliveryStats.pairs<<" staleMidpoints="<<deliveryStats.stale<<" pairAgeMs="<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<" publishMs="<<avg(deliveryPublishMs,deliveryPublished)<<" outputFenceMs="<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<" presentInFlightMs="<<delivery->inflight_ms()<<" busySlots="<<delivery->busy_slots()<<std::endl;
+            if(delivery)std::cout<<"DELIVERY STATUS queueFullPolls="<<deliveryFull<<" published="<<deliveryPublished<<" workerPairs="<<deliveryStats.pairs<<" staleMidpoints="<<deliveryStats.stale<<" pairAgeMs="<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<" publishMs="<<avg(deliveryPublishMs,deliveryPublished)<<" outputFenceMs="<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<" presentInFlightMs="<<delivery->inflight_ms()<<" busySlots="<<delivery->busy_slots()<<" outputPending="<<delivery->pending_output()<<" outputBufferStalls="<<deliveryStats.bufferStalls<<" outputBufferStallMs="<<avg(deliveryStats.bufferStallMs,deliveryStats.bufferStalls)<<" midpointCapacitySkips="<<deliveryStats.capacitySkips<<" midpointCapacityWaits="<<deliveryStats.midRetries<<std::endl;
             deliveryFull=deliveryPublished=0;deliveryPublishMs=0;
             gpuTimer.missed=gpuTimer.failed=gpuTimer.disjointCount=0;
             sourceSubmitMs=backCopyMs=midpointCpuMs=realCpuMs=0;realDispatches=0;

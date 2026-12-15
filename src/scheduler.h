@@ -84,3 +84,16 @@ constexpr bool delivery_midpoint_stale(bool newer,double ageMs,double halfMs){
 static_assert(!delivery_midpoint_stale(true,30,16));
 static_assert(!delivery_midpoint_stale(false,300,16));
 static_assert(delivery_midpoint_stale(true,101,16));
+
+constexpr int64_t midpoint_retry_budget(int64_t half){return half/4<1000?1000:half/4>6000?6000:half/4;}
+constexpr int64_t delivery_hold_us(int64_t half,int64_t refresh,bool backlog){
+    if(!backlog)return half;
+    auto shortened=half*2/3;
+    if(shortened<refresh)shortened=refresh;
+    return shortened>half?half:shortened;
+}
+static_assert(midpoint_retry_budget(20000)==5000);
+static_assert(midpoint_retry_budget(50000)==6000);
+static_assert(delivery_hold_us(30000,16667,true)==20000);
+static_assert(delivery_hold_us(12000,16667,true)==12000);
+static_assert(delivery_hold_us(30000,16667,false)==30000);

@@ -81,16 +81,24 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
         float4 m=motionIn.Load(int3(blockId,0));
         [branch] if (m.z<0.12) {
             int2 d=int2(m.xy);
-            float4 a=prevImage.Load(int3(bounded(p-d),0));
-            float4 b=nextImage.Load(int3(bounded(p+d),0));
-            imageOut[id.xy]=tagged(lerp(a,b,0.5).rgb,p);
+            // Phase zero retains the exact 2x integer motion path.
+            float t=padding.z==1?1.0/3.0:padding.z==2?2.0/3.0:0.5;
+            int2 da=d,db=d;
+            if(padding.z!=0){
+                da=int2(round(float2(d)*(2.0*t)));
+                db=int2(round(float2(d)*(2.0*(1.0-t))));
+            }
+            float4 a=prevImage.Load(int3(bounded(p-da),0));
+            float4 b=nextImage.Load(int3(bounded(p+db),0));
+            imageOut[id.xy]=tagged(lerp(a,b,t).rgb,p);
             return;
         }
         // Optional temporal fallback. This is blending, not motion reconstruction.
         if(padding.y!=0){
             float3 a=prevImage.Load(int3(p,0)).rgb;
             float3 b=nextImage.Load(int3(p,0)).rgb;
-            imageOut[id.xy]=tagged(lerp(a,b,0.5),p);
+            float t=padding.z==1?1.0/3.0:padding.z==2?2.0/3.0:0.5;
+            imageOut[id.xy]=tagged(lerp(a,b,t),p);
             return;
         }
     }

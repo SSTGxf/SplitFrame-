@@ -11,7 +11,7 @@ const state={games:[{name:'Azimuth <test>',exe:'C:\\Games\\Azimuth.exe',quality:
 adapters:[{index:0,label:'Radeon',identity:'AMD',outputs:[]},{index:1,label:'GeForce',identity:'NV',outputs:['DISPLAY1']}],windows:[{title:'FH2',exe:'C:\\Games\\Azimuth.exe',handle:42}],
 metric:[24,24,48,0,0,0,12,20,80,5,40,50,30,36,5,6,6,1,1,0.5,2,0,1280,720,24,24],captureHistory:[20,24],presentHistory:[40,48],hardware:'actual GPU',log:'test',running:true,diagnostic:false,sourceIndex:0,fgIndex:1};
 listener({data:{type:'state',force:true,state}});
-assert(el('content').innerHTML.includes('48.0'));assert(el('content').innerHTML.includes('Azimuth &lt;test&gt;'));assert(el('content').innerHTML.includes('No large stage loss detected'));
+assert(el('content').innerHTML.includes('48.0'));assert(el('content').innerHTML.includes('2.00×'));assert(el('content').innerHTML.includes('Azimuth &lt;test&gt;'));assert(el('content').innerHTML.includes('No large stage loss detected'));
 let zero={...state,metric:state.metric.slice()};zero.metric[1]=0;listener({data:{type:'state',force:true,state:zero}});assert(el('content').innerHTML.includes('No accepted midpoint Present calls'));listener({data:{type:'state',force:true,state}});
 let slow={...state,metric:state.metric.slice()};slow.metric[0]=5;slow.metric[24]=16;slow.metric[25]=15;listener({data:{type:'state',force:true,state:slow}});assert(el('content').innerHTML.includes('FG-side backlog'));listener({data:{type:'state',force:true,state}});
 for(const p of ['Games','Frame Generation','Hardware','Settings','Dashboard']){
