@@ -1,4 +1,4 @@
-# SplitFrame Studio / Mirage v0.3.1 (experimental)
+# SplitFrame Studio / Mirage v0.3.2 (experimental)
 
 External dual-GPU frame interpolation without game modifications or injection. v0.2 was tested on RX 5700 XT + GTX 570 with 5 unique captures/s and 10 Present calls/s; the observed 262.6 ms capture-to-upload CPU wall time and 181.6 ms pair time motivated this update. These are not actual scanout FPS or input latency.
 
@@ -39,3 +39,6 @@ CI verifies WARP motion, transfer, downsample color/order, benchmark, JavaScript
 
 ## v0.3.1 recovery
 Studio hosts the approved HTML on a local virtual origin, requests software browser composition and requires a UI-ready handshake before replacing the recovery interface. Startup errors are recorded at %LOCALAPPDATA%\SplitFrame\ui-startup.log. Legacy DXGI presentation with VSync is now the Studio default; experimental flip/nonblocking presentation is opt-in. A sparse black-source diagnostic helps distinguish capture failures from presentation issues. These are defensive changes, not proof that the reported black screen is fixed on physical hardware.
+
+## v0.3.2 WebView recovery
+BrowserProcessExited closes the WebView control. Studio now recreates it with a separate temporary-session profile directory (up to two live recovery attempts), ignores self-recovering GPU/utility subprocess exits, and logs runtime version, failure reason, exit code and browser PID. Mirage is not restarted by UI recovery. If recovery fails, the native interface remains usable. The cause of the browser exit on physical hardware remains unknown; diagnostics and recovery are not a guaranteed cure. Profiles are retained in profiles.json independently of WebView data.

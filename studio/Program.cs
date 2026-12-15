@@ -96,7 +96,7 @@ internal sealed class Studio : Form
 
     public Studio(bool startTray)
     {
-        Text="SplitFrame Studio • Mirage v0.3.1";
+        Text="SplitFrame Studio • Mirage v0.3.2";
         Size=new Size(1180,790); MinimumSize=new Size(900,650); StartPosition=FormStartPosition.CenterScreen;
         BackColor=Bg;ForeColor=TextColor;Font=new Font("Segoe UI",10);
         Directory.CreateDirectory(root);LoadPrefs();
@@ -124,6 +124,9 @@ internal sealed class Studio : Form
         Shown+=async (_,_)=>{ShowPage("Dashboard");await RefreshHardware();RefreshWindows();await InitWeb();timer.Start();if(startTray){WindowState=FormWindowState.Minimized;Hide();}};
     }
     const string StudioUri="https://splitframe.local/index.html";
+    int webRecoveryAttempts=0;
+    bool webRecovering=false;
+    readonly string webSession=Guid.NewGuid().ToString("N");
     void RecordUiFailure(string reason)
     {
         try{File.AppendAllText(Path.Combine(root,"ui-startup.log"),DateTime.Now.ToString("O")+" "+reason+Environment.NewLine);}catch{}
@@ -138,17 +141,38 @@ internal sealed class Studio : Form
         MessageBox.Show(this,reason+"\nThe basic recovery interface is available. Details: "+Path.Combine(root,"ui-startup.log"),
             "SplitFrame UI recovery",MessageBoxButtons.OK,MessageBoxIcon.Warning);
     }
+    async Task RecoverWeb(WebView2 failed,string reason)
+    {
+        if(closing||webRecovering||web!=failed)return;
+        webRecovering=true;webReady=false;
+        RecordUiFailure(reason);
+        try{
+            if(webRecoveryAttempts>=2){NativeFallback("WebView2 repeatedly exited. "+reason);return;}
+            ++webRecoveryAttempts;
+            Controls.Remove(failed);failed.Dispose();web=null;
+            foreach(Control c in Controls)c.Show();
+            ShowPage("Dashboard");
+            await Task.Delay(750);
+            if(!closing)await InitWeb();
+        }finally{webRecovering=false;}
+    }
     async Task InitWeb()
     {
         try{
             // The legacy display adapter can be incompatible with Chromium GPU composition.
             // This disables GPU acceleration only for Studio's browser process, not Mirage.
             var options=new CoreWebView2EnvironmentOptions("--disable-gpu");
-            var env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(root,"WebView-v03-recovery"),options);
+            string profile=Path.Combine(root,"WebView-v032",webSession+"-"+webRecoveryAttempts);
+            var env=await CoreWebView2Environment.CreateAsync(null,profile,options);
+            RecordUiFailure("WebView2 runtime "+env.BrowserVersionString+"; attempt "+webRecoveryAttempts+"; profile "+profile);
+            env.BrowserProcessExited+=(_,e)=>{
+                if(!closing&&IsHandleCreated)try{BeginInvoke(new Action(()=>RecordUiFailure("Browser process exit: "+e.BrowserProcessExitKind+" PID "+e.BrowserProcessId)));}catch(InvalidOperationException){}
+            };
             web=new WebView2{Dock=DockStyle.Fill,DefaultBackgroundColor=Bg};
             Controls.Add(web);web.BringToFront();
             await web.EnsureCoreWebView2Async(env);
-            var core=web.CoreWebView2;
+            var currentWeb=web;
+            var core=currentWeb.CoreWebView2;
             core.Settings.AreDevToolsEnabled=false;core.Settings.AreDefaultContextMenusEnabled=false;
             core.Settings.AreHostObjectsAllowed=false;core.Settings.IsStatusBarEnabled=false;
             // Use a stable local origin instead of NavigateToString/about:blank filtering.
@@ -162,12 +186,17 @@ internal sealed class Studio : Form
             core.NewWindowRequested+=(_,e)=>e.Handled=true;
             core.NavigationCompleted+=(_,e)=>{if(!e.IsSuccess)handshake.TrySetException(new InvalidOperationException("Local UI navigation failed: "+e.WebErrorStatus));};
             core.ProcessFailed+=(_,e)=>{
-                string msg="WebView2 process failed: "+e.ProcessFailedKind;
-                if(!handshake.Task.IsCompleted)handshake.TrySetException(new InvalidOperationException(msg));
-                else if(!closing&&IsHandleCreated)BeginInvoke(new Action(()=>{if(web!=null)NativeFallback(msg);}));
+                string msg="WebView2 process failed: "+e.ProcessFailedKind+" reason="+e.Reason+" exit=0x"+unchecked((uint)e.ExitCode).ToString("X8")+" description="+e.ProcessDescription;
+                if(closing||web!=currentWeb)return;
+                RecordUiFailure(msg);
+                // GPU and utility subprocess exits are normally self-recovering.
+                if(e.ProcessFailedKind!=CoreWebView2ProcessFailedKind.BrowserProcessExited &&
+                   e.ProcessFailedKind!=CoreWebView2ProcessFailedKind.RenderProcessExited)return;
+                if(!handshake.Task.IsCompleted){handshake.TrySetException(new InvalidOperationException(msg));return;}
+                if(IsHandleCreated)BeginInvoke(new Action(async ()=>{await RecoverWeb(currentWeb,msg);}));
             };
             core.WebMessageReceived+=async (_,e)=>{
-                if(!string.Equals(e.Source,StudioUri,StringComparison.OrdinalIgnoreCase))return;
+                if(web!=currentWeb||!string.Equals(e.Source,StudioUri,StringComparison.OrdinalIgnoreCase))return;
                 try{
                     using var j=JsonDocument.Parse(e.WebMessageAsJson);
                     string? action=j.RootElement.GetProperty("action").GetString();
@@ -184,12 +213,16 @@ internal sealed class Studio : Form
             sourceBox=fgBox=windowBox=qualityBox=outputBox=null;games=null;nameBox=exeBox=hardwareText=null;capBox=null;fullBox=autoProfile=null;startButton=null;
             web.BringToFront();
             RecordUiFailure("Approved HTML UI ready; WebView2 software composition enabled.");
-        }catch(Exception e){NativeFallback("Approved HTML UI could not start: "+e.Message);}
+        }catch(Exception e){
+            string reason="Approved HTML UI could not start: "+e.Message;
+            if(!closing&&web!=null&&!webRecovering&&webRecoveryAttempts<2)await RecoverWeb(web,reason);
+            else if(!closing)NativeFallback(reason);
+        }
     }
     void WebToast(string message)
     {
         if(webReady&&web?.CoreWebView2!=null&&!closing)
-            web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new{type="toast",text=message},jsonOptions));
+            try{web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new{type="toast",text=message},jsonOptions));}catch(InvalidOperationException){}catch(System.Runtime.InteropServices.COMException){}
         Append(message);
     }
     void PushWeb(bool force=false)
@@ -210,7 +243,7 @@ internal sealed class Studio : Form
             auto=prefs.Auto,startup=prefs.StartWithWindows,minimize=prefs.MinimizeToTray,
             sourceIndex=Index(si),fgIndex=Index(fi),activeSourceIndex,activeFgIndex
         }};
-        try{web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(payload,jsonOptions));}catch(InvalidOperationException){}
+        try{web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(payload,jsonOptions));}catch(InvalidOperationException){}catch(System.Runtime.InteropServices.COMException){}
     }
     async Task WebAction(JsonElement j)
     {
