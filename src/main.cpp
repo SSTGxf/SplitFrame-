@@ -816,10 +816,10 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     bool reportedFirstMidpoint=false;
     bool paused=false,keyWasDown=false,hudKeyWasDown=false;
     RECT lastOverlay{};auto trackAt=Clock::now()-1s;
-    GpuTimer gpuTimer(fg);std::vector<uint8_t> prior;
+    GpuTimer gpuTimer(fg);std::vector<uint8_t> prior,priorPixels;
     bool marker=false,markerKeyWasDown=false,priorRealAccepted=true;
     uint64_t sourceId=0,presentId=0;
-    unsigned schedulerSkips=0,realAccepted=0,realAbandoned=0,completionCount=0,completionUntracked=0;
+    unsigned schedulerSkips=0,realAccepted=0,realAbandoned=0,completionCount=0,completionUntracked=0,pairCount=0;
     struct Completion{com_ptr<ID3D11Query> q;};
     std::deque<Completion> completions;
     auto trackCompletion=[&](){
@@ -856,7 +856,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         auto qe=qpc();
         presentMs+=ms(Clock::now()-before);
         ++presentId;
-        if(trace.is_open())trace<<GetCurrentProcessId()<<','<<presentId<<','<<sourceId<<','<<(midpoint?"midpoint":repeat?"repeat":"real")<<','<<qb<<','<<qe<<','<<(hr==S_OK?1:0)<<','<<static_cast<long>(hr)<<','<<(marker?1:0)<<'\n';
+        if(trace.is_open()&&presentId<=1000000)trace<<GetCurrentProcessId()<<','<<presentId<<','<<sourceId<<','<<(midpoint?"midpoint":repeat?"repeat":"real")<<','<<qb<<','<<qe<<','<<(hr==S_OK?1:0)<<','<<static_cast<long>(hr)<<','<<(marker?1:0)<<'\n';
         if(hr==DXGI_ERROR_WAS_STILL_DRAWING||hr==DXGI_STATUS_OCCLUDED){++presentDrops;return false;}
         check_hresult(hr);
         if(hr!=S_OK){++presentDrops;return false;}
@@ -870,14 +870,14 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         if(key&&!keyWasDown){paused=!paused;std::cout<<(paused?"FG paused; real frames only":"FG resumed")<<std::endl;}
         keyWasDown=key;
         bool markerKey=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F9)&0x8000);
-        if(markerKey&&!markerKeyWasDown){marker=!marker;std::cout<<"FRAME MARKERS "<<(marker?"on: green real, purple midpoint, yellow probable repeat":"off")<<std::endl;}
+        if(markerKey&&!markerKeyWasDown){marker=!marker;std::cout<<"FRAME MARKERS "<<(marker?"on: green real, purple midpoint, yellow byte-identical capture":"off")<<std::endl;}
         markerKeyWasDown=markerKey;
         bool hudKey=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F11)&0x8000);
         if(hudKey&&!hudKeyWasDown)hud.toggle();hudKeyWasDown=hudKey;
         if(opt.overlay){
             if(GetForegroundWindow()!=src||IsIconic(src)){
                 if(schedule.pending){schedule.clear();++realAbandoned;}
-                first=true;prior.clear();priorRealAccepted=true;
+                first=true;prior.clear();producer.recycle(std::move(priorPixels));priorPixels.clear();priorRealAccepted=true;
                 ShowWindow(dest,SW_HIDE);hud.hide();std::this_thread::sleep_for(15ms);lastReal=now;continue;
             }
             if(now-trackAt>=100ms||!IsWindowVisible(dest)){
@@ -895,10 +895,10 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             if(schedule.due(tick)&&available()){
                 p->generate(next,next,false,marker?(pendingRepeat?3u:1u):0u);
                 priorRealAccepted=present(false,pendingRepeat);
-                if(priorRealAccepted){pair+=ms(Clock::now()-pairStart);schedule.clear();next=1-next;}
+                if(priorRealAccepted){pair+=ms(Clock::now()-pairStart);++pairCount;schedule.clear();next=1-next;}
             }
             if(schedule.expired(tick)){
-                pair+=ms(Clock::now()-pairStart);schedule.clear();++realAbandoned;priorRealAccepted=false;next=1-next;
+                pair+=ms(Clock::now()-pairStart);++pairCount;schedule.clear();++realAbandoned;priorRealAccepted=false;next=1-next;
             }
             if(schedule.pending){std::this_thread::sleep_for(1ms);}
         }
@@ -916,18 +916,18 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 fg.ctx->ClearState();p.reset();
                 p=std::make_unique<Pipeline>(source,fg,w,h,false,!opt.legacyUpload);p->quality=static_cast<UINT>(opt.quality);p->block=opt.quality==0?32u:16u;
                 check_hresult(swap->ResizeBuffers(0,w,h,DXGI_FORMAT_UNKNOWN,swapFlags));
-                first=true;next=0;prior.clear();cadence=ms(interval);priorRealAccepted=true;
+                first=true;next=0;prior.clear();producer.recycle(std::move(priorPixels));priorPixels.clear();cadence=ms(interval);priorRealAccepted=true;
                 std::cout<<"RESIZE "<<w<<"x"<<h<<" FABRIC upload="<<(p->dynamicUpload?"write-discard":"update-subresource")<<std::endl;
             }
             auto began=Clock::now();readbackMs+=frame->readbackMs;copyMs+=frame->copyMs;queueMs+=std::max(0.0,ms(began-frame->at)-frame->readbackMs-frame->copyMs);
-            p->upload_cpu(frame->pixels.data(),next);uploadMs+=ms(Clock::now()-began);transfer+=ms(Clock::now()-frame->at);producer.recycle(std::move(frame->pixels));
+            p->upload_cpu(frame->pixels.data(),next);uploadMs+=ms(Clock::now()-began);transfer+=ms(Clock::now()-frame->at);
             bytes+=double(w)*h*4;
             auto elapsed=first?interval:frame->at-last;last=frame->at;lastReal=now;++captured;++sourceId;
             if(!first)cadence=0.8*cadence+0.2*std::clamp(ms(elapsed),ms(interval),200.0);
             bool cut=!prior.empty()&&double(difference(prior,frame->fingerprint))/frame->fingerprint.size()>65.0;
             bool expired=ms(Clock::now()-frame->at)>std::max(100.0,2.0*cadence);
             if(expired)++lateFrames;
-            bool repeat=!prior.empty()&&prior==frame->fingerprint;
+            bool repeat=!prior.empty()&&prior==frame->fingerprint&&priorPixels==frame->pixels;
             bool midpointAccepted=false;
             if(should_interpolate(first,paused,cut)&&!repeat&&priorRealAccepted&&available()){
                 ++fgAttempts;gpuTimer.start();p->generate(1-next,next,true,marker?2u:0u);gpuTimer.stop();trackCompletion();
@@ -939,7 +939,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto halfUs=static_cast<int64_t>(std::clamp(cadence*500.0,4000.0,50000.0));
             schedule.arm(tick,midpointAccepted?halfUs:0,halfUs+20000);
             pendingRepeat=repeat;pairStart=began;
-            prior=std::move(frame->fingerprint);first=false;
+            prior=std::move(frame->fingerprint);producer.recycle(std::move(priorPixels));priorPixels=std::move(frame->pixels);first=false;
         }else std::this_thread::sleep_for(1ms);
         gpuTimer.collect(gpuMs,gpuCount);collectCompletions();
         auto end=Clock::now();
@@ -948,7 +948,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto [ss,fs]=sensors.sample();
             double sb=budget_usage(source),fb=budget_usage(fg);
             if(opt.transferHeight<0&&captured>=5){
-                double meanTransfer=transfer/captured,meanPair=pair/captured;
+                double meanTransfer=transfer/captured,meanPair=pair/std::max(1u,pairCount);
                 bool stressed=meanTransfer>cadence*1.15||meanPair>cadence*0.95||presentDrops>captured/2;
                 bool comfortable=meanTransfer<cadence*0.45&&meanPair<cadence*0.65&&presentDrops==0;
                 poor=stressed?poor+1:0;good=comfortable?good+1:0;
@@ -957,16 +957,16 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 else if(good>=8)nextHeight=chosenHeight<720?720:1080;
                 if(nextHeight!=chosenHeight){chosenHeight=nextHeight;producer.set_height(chosenHeight);poor=good=0;std::cout<<"Adaptive transfer height "<<chosenHeight<<std::endl;}
             }
-            HudSample hudData;hudData.capture=captured/seconds;hudData.generated=generated/seconds;hudData.present=presents/seconds;hudData.sourceUtil=ss.util;hudData.sourceTemp=ss.temp;hudData.fgUtil=fs.util;hudData.fgTemp=fs.temp;hudData.sourceBudget=sb>=0?sb*100:-1;hudData.fgBudget=fb>=0?fb*100:-1;hudData.transfer=bytes/seconds/1000000.0;hudData.gpu=gpuCount?gpuMs/gpuCount:-1;hudData.pair=captured?pair/captured:-1;hudData.width=w;hudData.height=h;hudData.quality=opt.quality;hudData.paused=paused;hud.update(hudData);
+            HudSample hudData;hudData.capture=captured/seconds;hudData.generated=generated/seconds;hudData.present=presents/seconds;hudData.sourceUtil=ss.util;hudData.sourceTemp=ss.temp;hudData.fgUtil=fs.util;hudData.fgTemp=fs.temp;hudData.sourceBudget=sb>=0?sb*100:-1;hudData.fgBudget=fb>=0?fb*100:-1;hudData.transfer=bytes/seconds/1000000.0;hudData.gpu=gpuCount?gpuMs/gpuCount:-1;hudData.pair=pairCount?pair/pairCount:-1;hudData.width=w;hudData.height=h;hudData.quality=opt.quality;hudData.paused=paused;hud.update(hudData);
             if(opt.quality==1&&gpuCount){double ratio=(gpuMs/gpuCount)/cadence;if(ratio>0.40)p->block=32;else if(ratio<0.18)p->block=16;}
             if(sb>1.0||fb>1.0){if(++overBudget>=3)throw std::runtime_error("Local VRAM budget exceeded for three consecutive samples; capture stopped.");}else overBudget=0;
             std::cout<<std::fixed<<std::setprecision(2)<<"METRIC "<<captured/seconds<<","<<generated/seconds<<","<<presents/seconds
               <<","<<dropped<<","<<duplicates<<","<<cuts<<","<<transfer/std::max(1u,captured)
-              <<","<<pair/std::max(1u,captured)<<","<<bytes/seconds/1000000.0<<","<<(gpuCount?gpuMs/gpuCount:-1.0)
+              <<","<<pair/std::max(1u,pairCount)<<","<<bytes/seconds/1000000.0<<","<<(gpuCount?gpuMs/gpuCount:-1.0)
               <<","<<ss.util<<","<<ss.temp<<","<<fs.util<<","<<fs.temp<<","<<(sb>=0?sb*100:-1)<<","<<(fb>=0?fb*100:-1)<<","<<readbackMs/std::max(1u,captured)<<","<<copyMs/std::max(1u,captured)<<","<<uploadMs/std::max(1u,captured)<<","<<presentMs/std::max(1u,attempts)<<","<<queueMs/std::max(1u,captured)<<","<<presentDrops<<","<<w<<","<<h<<","<<producer.get_arrivals()/seconds<<","<<producer.get_ready()/seconds<<std::endl;
-            if(trace.is_open())trace.flush();
+            if(trace.is_open()){trace.flush();if(presentId>=1000000){trace.close();std::cout<<"PRESENT TRACE capped at one million attempts; restart for further correlation."<<std::endl;}}
             std::cout<<"PRESENT STATUS realAccepted="<<realAccepted<<" midpointAccepted="<<generated<<" schedulerSkips="<<schedulerSkips<<" abandonedReal="<<realAbandoned<<" midpointGpuCompletions="<<completionCount<<" completionUntracked="<<completionUntracked<<" displayed=unavailable_without_ETW"<<std::endl;
-            realAccepted=schedulerSkips=realAbandoned=completionCount=completionUntracked=0;
+            realAccepted=schedulerSkips=realAbandoned=completionCount=completionUntracked=pairCount=0;
             auto full=producer.get_ring_full(),stale=producer.get_ring_superseded();
             if(full||stale||producer.get_pending_limit()<3)std::cout<<"CAPTURE STATUS stagingFullDrops="<<full<<" supersededReadbacks="<<stale<<" pendingLimit="<<producer.get_pending_limit()<<std::endl;
             if(captured&&generated==0)std::cout<<"FG STATUS zero accepted midpoint presents: captured="<<captured<<" attempted="<<fgAttempts<<" presentRejected="<<fgPresentDrops<<" warmup="<<warmupFrames<<" paused="<<pausedFrames<<" sceneCuts="<<cuts<<" late="<<lateFrames<<std::endl;

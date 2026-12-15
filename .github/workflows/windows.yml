@@ -23,6 +23,13 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
       - name: Validate Studio UI and message bridge contract
         run: node studio/test-ui.cjs
+      - name: Test independent display evidence parser
+        run: dotnet run --project verification-tests/VerificationTests.csproj -c Release
+      - name: Fetch pinned PresentMon console
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/PresentMon-2.6.1-x64.exe" -OutFile PresentMon.exe
+          if ((Get-FileHash PresentMon.exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne "809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a") { throw "PresentMon SHA256 mismatch" }
       - name: Publish Studio
         run: dotnet publish studio/SplitFrameStudio.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o out
       - name: Package
@@ -30,6 +37,8 @@ jobs:
         run: |
           Copy-Item build/Release/Mirage.exe out/
           Copy-Item README.md out/
+          Copy-Item PresentMon.exe out/
+          Copy-Item third_party/PresentMon-LICENSE.txt out/
           (Get-FileHash out/*.exe -Algorithm SHA256 | Format-Table -AutoSize | Out-String) | Set-Content out/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:

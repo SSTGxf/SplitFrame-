@@ -89,6 +89,10 @@ internal sealed class Studio : Form
     TextBox? nameBox,exeBox,hardwareText;
     Button? startButton;
     Process? worker;
+    string? sessionTrace;
+    string displayVerification="Unavailable — run a 20-second display verification during gameplay.";
+    bool verifying=false;
+    CancellationTokenSource? verificationCancel;
     WebView2? web;
     bool webReady=false;
     readonly JsonSerializerOptions jsonOptions=new(){PropertyNamingPolicy=JsonNamingPolicy.CamelCase};
@@ -244,7 +248,7 @@ internal sealed class Studio : Form
         }
         var payload=new{type="state",force,state=new{
             games=prefs.Games,selected=prefs.Selected,adapters=adapters.Select(a=>new{a.Index,a.Label,a.Identity,outputs=outputs.GetValueOrDefault(a.Index)??new List<string>()}),
-            windows,metric=metrics,captureHistory=captureHistory.ToArray(),presentHistory=presentHistory.ToArray(),hardware,log=log.Text,
+            windows,displayVerification,verifying,metric=metrics,captureHistory=captureHistory.ToArray(),presentHistory=presentHistory.ToArray(),hardware,log=log.Text,
             running=worker!=null,diagnostic,activeGame=worker!=null&&!diagnostic?manualProfile?.Name:null,
             lastSessionGame=manualProfile?.Name,lastSessionQuality=manualProfile?.Quality,lastSampleAt=lastMetricAt?.ToLocalTime().ToString("HH:mm:ss"),
             telemetryFrozen=metrics.Length>0&&(worker==null||diagnostic),
@@ -300,6 +304,7 @@ internal sealed class Studio : Form
                 break;
             }
             case "export":Export();break;
+            case "verifyDisplay":await VerifyDisplay();break;
             case "folder":Process.Start(new ProcessStartInfo(root){UseShellExecute=true});break;
             case "swap":{
                 var p=Selected;if(p==null)break;
@@ -392,7 +397,8 @@ internal sealed class Studio : Form
         foreach(var l in new[]{capture,generated,presented,transfer,pair,dropped,throughput,gpuTime,sourceSensors,fgSensors}){l.AutoSize=true;l.Font=new Font("Segoe UI",12);l.ForeColor=TextColor;}
         Add(page,Card("LIVE ENGINE TELEMETRY",Row(capture,generated,presented),Row(transfer,pair,dropped,throughput,gpuTime),Row(sourceSensors,fgSensors),chart,Label("Purple: unique captures/s   •   Green: successful Present calls/s (not scanout FPS)",9,Muted)));
         var export=Button("Export session CSV",false);export.Click+=(_,_)=>Export();
-        Add(page,Card("DIAGNOSTICS",Label("Capture and presentation counts are not game-native FPS. GPU vendor sensors and local process VRAM budget utilization appear when supported; no measured scanout rate.",9,Muted),log,Row(export)));
+        var verify=Button("Verify displayed FPS (20s)",false);verify.Click+=async(_,_)=>await VerifyDisplay();
+        Add(page,Card("DIAGNOSTICS",Label("Capture and presentation counts are not game-native FPS. GPU vendor sensors and local process VRAM budget utilization appear when supported; no measured scanout rate.",9,Muted),log,Row(export,verify)));
         UpdateMetrics(null);
     }
     void Games()
@@ -584,10 +590,13 @@ internal sealed class Studio : Form
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
         if(p.Fullscreen)args.Add("--fullscreen");if(p.Overlay)args.Add("--overlay");if(!p.ExperimentalPresent||p.Vsync)args.Add("--vsync");if(!p.ExperimentalPresent)args.Add("--legacy-present");if(p.Hud)args.Add("--hud");args.AddRange(new[]{"--hud-scale",Math.Clamp(p.HudScale,50,150).ToString(),"--hud-opacity",Math.Clamp(p.HudOpacity,35,100).ToString(),"--hud-corner",Math.Clamp(p.HudCorner,0,3).ToString()});if(p.FastLegacy&&!p.ExperimentalPresent)args.Add("--fast-legacy");if(p.Dedupe)args.Add("--dedupe");if(!p.Overlay&&!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});args.AddRange(new[]{"--transfer-height",p.TransferHeight.ToString()});
-        targetPid=w.Pid;manualProfile=new Profile{Name=p.Name,Quality=p.Quality};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";lastMetricAt=null;UpdateMetrics(null);
+        targetPid=w.Pid;manualProfile=new Profile{Name=p.Name,Quality=p.Quality,Exe=w.Exe};activeSourceIndex=s;activeFgIndex=f;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";lastMetricAt=null;UpdateMetrics(null);
         csv.Add("utc,captured_consumed_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,capture_to_upload_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,transfer_width,transfer_height,wgc_arrivals_fps,source_ready_fps");
         try{
             string eventName=@"Local\SplitFrame.Stop."+Guid.NewGuid().ToString("N");
+            var dir=Path.Combine(root,"verification",Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
+            sessionTrace=Path.Combine(dir,"mirage-present.csv");args.AddRange(new[]{"--present-trace",sessionTrace});
+            displayVerification="Unavailable — run a 20-second display verification during gameplay.";
             stopEvent=new EventWaitHandle(false,EventResetMode.ManualReset,eventName);
             args.AddRange(new[]{"--stop-event",eventName});
             Run(args,false);
@@ -624,9 +633,40 @@ internal sealed class Studio : Form
         if(line is null||closing||!IsHandleCreated)return;
         try{BeginInvoke(new Action(()=>{if(worker!=p)return;if(line.StartsWith("METRIC ")&&!diagnostic){var sample=line[7..];var fields=sample.Split(',');if(fields.Length!=26||fields.Any(x=>!double.TryParse(x,NumberStyles.Float,CultureInfo.InvariantCulture,out double n)||!double.IsFinite(n)))return;lastMetric=sample;lastMetricAt=DateTimeOffset.UtcNow;csv.Add(lastMetricAt.Value.ToString("O")+","+lastMetric);if(csv.Count>36001)csv.RemoveAt(1);UpdateMetrics(lastMetric);}else if(line.StartsWith("BENCH ")){Append("Benchmark (width,height,transfer ms,compute+readback ms,payload MB/s): "+line[6..]);}else Append(line);}));}catch(InvalidOperationException){}
     }
+    async Task VerifyDisplay()
+    {
+        if(verifying)return;
+        if(worker is not Process running||diagnostic||targetPid<=0||sessionTrace is null||manualProfile is null){Append("Start Mirage with a game before display verification.");return;}
+        var pm=Path.Combine(AppContext.BaseDirectory,"PresentMon.exe");
+        if(!File.Exists(pm)){Append("PresentMon.exe missing from the extracted package. Displayed FPS unavailable.");return;}
+        int mid=running.Id,gid=targetPid;string trace=sessionTrace,game=Path.GetFileName(manualProfile.Exe);
+        if(string.IsNullOrWhiteSpace(game)){Append("Game executable identity unavailable.");return;}
+        verifying=true;using var cancel=new CancellationTokenSource(TimeSpan.FromSeconds(40));verificationCancel=cancel;
+        displayVerification="Measuring ETW display events for 20 seconds; keep the gameplay window focused.";Append(displayVerification);
+        try{
+            var folder=Path.Combine(Path.GetDirectoryName(trace)!,Guid.NewGuid().ToString("N"));Directory.CreateDirectory(folder);
+            var raw=Path.Combine(folder,"presentmon.csv");
+            var info=new ProcessStartInfo(pm){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
+            foreach(string a in new[]{"--process_name","Mirage.exe","--process_name",game,"--v1_metrics","--qpc_time","--output_file",raw,"--session_name","SplitFrame-"+Guid.NewGuid().ToString("N"),"--timed","20","--terminate_after_timed","--no_console_stats"})info.ArgumentList.Add(a);
+            using var proc=Process.Start(info)??throw new InvalidOperationException("PresentMon launch failed.");
+            try{
+                var stdout=proc.StandardOutput.ReadToEndAsync();var stderr=proc.StandardError.ReadToEndAsync();
+                await proc.WaitForExitAsync(cancel.Token);
+                var output=await stdout;var error=await stderr;
+                if(proc.ExitCode!=0||!File.Exists(raw))throw new InvalidOperationException("PresentMon capture failed: "+(error+output).Trim());
+                await Task.Delay(1500,cancel.Token);
+                if(worker!=running||sessionTrace!=trace)throw new InvalidOperationException("Mirage session changed during capture.");
+                var result=await Task.Run(()=>DisplayEvidence.Analyze(raw,trace,mid,gid),cancel.Token);
+                File.WriteAllText(Path.Combine(folder,"summary.txt"),result);
+                displayVerification=result;Append(result);Append("Display evidence: "+folder);
+            }finally{if(!proc.HasExited){try{proc.Kill(true);await proc.WaitForExitAsync();}catch(InvalidOperationException){}}}
+        }catch(Exception e){displayVerification="Unavailable — "+e.Message;Append(displayVerification);}
+        finally{verificationCancel=null;verifying=false;PushWeb(true);}
+    }
     void Ended(Process p)
     {
         if(worker!=p)return;
+        verificationCancel?.Cancel();
         int code=p.ExitCode;bool wasDiag=diagnostic;int pid=targetPid;
         worker=null;targetPid=0;diagnostic=false;p.Dispose();stopEvent?.Dispose();stopEvent=null;
         if(!wasDiag&&pid!=0)suppressedPid=pid;
@@ -636,6 +676,7 @@ internal sealed class Studio : Form
     void Stop(bool suppress)
     {
         if(worker is not Process p)return;
+        verificationCancel?.Cancel();
         if(suppress&&targetPid!=0)suppressedPid=targetPid;
         worker=null;targetPid=0;diagnostic=false;
         try{if(!p.HasExited){if(stopEvent!=null)stopEvent.Set();else p.CloseMainWindow();if(!p.WaitForExit(1500)){p.Kill(true);p.WaitForExit(1500);}}}catch(Exception e){Append("Stop: "+e.Message);}
