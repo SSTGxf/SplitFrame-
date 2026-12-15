@@ -114,18 +114,18 @@ class FrameDelivery {
             bool blocking=opt.blockingPresent;
             double refreshMs=1000.0/60.0;
             auto lastAccepted=Clock::now()-1s;
-            HMONITOR lastMonitor=nullptr;
+            auto nextMonitorCheck=Clock::now();HWND dest=nullptr;
+            DXGI_SWAP_CHAIN_DESC chainDesc{};check_hresult(swap->GetDesc(&chainDesc));dest=chainDesc.OutputWindow;
             std::optional<Clock::time_point> blockedAt;
             while(!stopping(stop)){
                 DeliveryStats stat;stat.blocking=blocking;
-                auto monitor=MonitorFromWindow(opt.hwnd?reinterpret_cast<HWND>(opt.hwnd):nullptr,MONITOR_DEFAULTTONEAREST);
-                // Query the actual swap-chain output initially and periodically after monitor changes.
-                DXGI_SWAP_CHAIN_DESC sc{};if(SUCCEEDED(swap->GetDesc(&sc)))monitor=MonitorFromWindow(sc.OutputWindow,MONITOR_DEFAULTTONEAREST);
-                if(monitor!=lastMonitor){
-                    lastMonitor=monitor;MONITORINFOEXW info{};info.cbSize=sizeof(info);DEVMODEW mode{};mode.dmSize=sizeof(mode);
-                    if(GetMonitorInfoW(monitor,&info)&&EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&mode)&&mode.dmDisplayFrequency>1){
+                if(Clock::now()>=nextMonitorCheck){
+                    auto monitor=MonitorFromWindow(dest,MONITOR_DEFAULTTONEAREST);
+                    MONITORINFOEXW info{};info.cbSize=sizeof(info);DEVMODEW mode{};mode.dmSize=sizeof(mode);
+                    if(GetMonitorInfoW(monitor,reinterpret_cast<MONITORINFO*>(&info))&&EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&mode)&&mode.dmDisplayFrequency>1){
                         refreshHz=mode.dmDisplayFrequency;refreshMs=1000.0/mode.dmDisplayFrequency;
                     }
+                    nextMonitorCheck=Clock::now()+1s;
                 }
                 unsigned pending=0;int freeBuffer=-1;
                 for(int i=0;i<static_cast<int>(outputBuffers.size());++i){
@@ -139,7 +139,9 @@ class FrameDelivery {
                     if(slots[i].state.load(std::memory_order_acquire)==2&&(selected<0||slots[i].source<slots[selected].source))selected=i;
                 // Prefetch one complete atlas into a free private texture even while another
                 // packet is waiting for its next per-frame deadline.
-                if(freeBuffer>=0&&selected>=0){
+                bool frameDue=false;
+                for(auto const& packet:packets)if(packet.active&&Clock::now()+2ms>=packet.due)frameDue=true;
+                if(freeBuffer>=0&&selected>=0&&!frameDue){
                     auto& slot=slots[selected];
                     if(acquire_pair(slot.shared.reader.get(),1)){
                         slot.state.store(3,std::memory_order_release);
@@ -152,7 +154,7 @@ class FrameDelivery {
                         b.prepare(output,packet.w,packet.h,packet.planes);
                         output.ctx->CopyResource(b.image.get(),slot.shared.read.get());output.ctx->Flush();
                         check_hresult(slot.shared.reader->ReleaseSync(0));slot.state.store(0,std::memory_order_release);
-                        packet.active=true;packet.due=Clock::now();packet.deadline=packet.due+std::chrono::microseconds(std::max<int64_t>(50000,packet.cadenceUs*2));
+                        packet.active=true;packet.due=Clock::now();packet.deadline=packet.published+std::chrono::microseconds(std::max<int64_t>(100000,packet.cadenceUs*2));
                         ++stat.pairs;stat.ageMs+=ms(Clock::now()-packet.capture);
                     }
                 }
@@ -167,7 +169,8 @@ class FrameDelivery {
                     auto& p=packets[active];auto& b=outputBuffers[active];auto now=Clock::now();
                     bool valid=visible.load()&&epoch.load()==p.epoch;
                     bool real=p.cursor+1==p.count;
-                    bool newer=selected>=0;
+                    bool newer=false;
+                    for(auto const& slot:slots)if(slot.state.load(std::memory_order_acquire)==2&&slot.source>p.source)newer=true;
                     for(auto const& other:packets)if(other.active&&other.source>p.source)newer=true;
                     auto retire=[&](){p.active=false;b.submit(output);output.ctx->Flush();};
                     if(!valid){stat.stale+=p.count-p.cursor-1;++stat.abandoned;retire();}
@@ -178,7 +181,7 @@ class FrameDelivery {
                         }
                         int64_t refreshUs=static_cast<int64_t>(refreshMs*1000.0);
                         int64_t step=frame_step_us(p.cadenceUs,p.count,refreshUs,opt.vsync&&!opt.fastLegacy);
-                        auto gap=std::chrono::microseconds(opt.vsync&&!opt.fastLegacy?refreshUs:1000);
+                        auto gap=std::chrono::microseconds(p.cursor==0&&!newer?step:(opt.vsync&&!opt.fastLegacy?refreshUs:1000));
                         auto due=std::max(p.due,lastAccepted+gap);
                         // Drop only optional images if an older packet has missed its
                         // time budget and newer work exists. A real frame always gets a chance.

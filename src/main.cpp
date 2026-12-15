@@ -214,7 +214,7 @@ struct GpuTimer {
             if(hr==S_FALSE)continue;
             s.pending=false;
             if(hr!=S_OK){++failed;init(s);continue;}
-            if(!d.Disjoint&&d.Frequency&&b>=a){total+=double(b-a)*1000.0/double(d.Frequency);++count;}else ++disjointCount;
+            if(!d.Disjoint&&d.Frequency&&b>a){total+=double(b-a)*1000.0/double(d.Frequency);++count;}else ++disjointCount;
         }
     }
 };
@@ -545,6 +545,21 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
             require(tested&&double(correct)/double(tested)>=0.95,"Reused-motion temporal phase regression.");
         }
         std::cout<<"One-third and two-thirds motion reuse passed (diagnostic only).\n";
+        for(UINT y=0;y<H;++y)for(UINT x=0;x<W;++x){
+            size_t k=(size_t(y)*W+x)*4;auto v=pattern(int(x)+8,int(y));
+            pixels[k]=pixels[k+1]=pixels[k+2]=v;pixels[k+3]=255;
+        }
+        p.upload_cpu(pixels.data(),2);p.refine=true;p.occlusion=true;p.generate(0,1,true,0,0,false,2);
+        f.ctx->CopyResource(read.get(),p.result.get());check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));
+        size_t enhancedCorrect=0,enhancedTotal=0;
+        for(UINT y=16;y<H-16;++y)for(UINT x=24;x<W-24;++x){
+            auto v=static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch+x*4;
+            int expected=pattern(int(x)-4,int(y));
+            if(std::abs(int(v[0])-expected)<=1&&std::abs(int(v[1])-expected)<=1&&std::abs(int(v[2])-expected)<=1&&v[3]==255)++enhancedCorrect;
+            ++enhancedTotal;
+        }
+        f.ctx->Unmap(read.get(),0);require(enhancedTotal&&double(enhancedCorrect)/double(enhancedTotal)>=0.95,"Enhanced motion/history regression.");
+        p.refine=false;p.occlusion=false;std::cout<<"Enhanced motion/history synthetic translation passed.\n";
         for(size_t i=0;i<pixels.size();i+=4){pixels[i]=17;pixels[i+1]=101;pixels[i+2]=231;pixels[i+3]=77;}
         p.upload_cpu(pixels.data(),1);p.generate(1,1,false);
         f.ctx->CopyResource(read.get(),p.result.get());
@@ -1014,7 +1029,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         com_ptr<ID3D11Texture2D> staging,motionStaging;std::vector<uint8_t> prev,next;
         UINT w=0,h=0,block=32,bw=0,bh=0;uint64_t id=0;bool pending=false,marked=false,blend=false;
     } probe;
-    auto nextProbeAt=Clock::now();
+    auto nextProbeAt=Clock::now();bool probeSecond=false;
     auto collectProbe=[&](){
         if(!probe.pending)return;
         D3D11_MAPPED_SUBRESOURCE map{};
@@ -1181,17 +1196,20 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 midpointCpuMs+=ms(Clock::now()-dispatchStart);
                 // Periodic nonblocking evidence, even without diagnostic markers.
                 // Bound readback overhead to one sample per five seconds, one in flight.
-                if(!probe.pending&&Clock::now()>=nextProbeAt&&priorPixels.size()==frame->pixels.size()){
+                auto sampleMidpoint=[&](uint64_t id){
+                    if(probe.pending||Clock::now()<nextProbeAt||priorPixels.size()!=frame->pixels.size())return;
                     if(!probe.staging||probe.w!=w||probe.h!=h){
                         probe.staging=texture(fg,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
                         probe.motionStaging=texture(fg,p->bw,p->bh,DXGI_FORMAT_R32G32B32A32_FLOAT,0,true);
                         probe.w=w;probe.h=h;
                     }
-                    probe.prev=priorPixels;probe.next=frame->pixels;probe.id=midpointId;probe.pending=true;
+                    probe.prev=priorPixels;probe.next=frame->pixels;probe.id=id;probe.pending=true;
                     probe.block=p->block;probe.marked=marker;probe.blend=p->blendFallback;
                     fg.ctx->CopyResource(probe.staging.get(),p->result.get());
-                    fg.ctx->CopyResource(probe.motionStaging.get(),p->motion.get());nextProbeAt=Clock::now()+5s;
-                }
+                    fg.ctx->CopyResource(probe.motionStaging.get(),p->motion.get());nextProbeAt=Clock::now()+5s;probeSecond=!probeSecond;
+                };
+                bool sampleLater=mode==3&&probeSecond;
+                if(!sampleLater)sampleMidpoint(midpointId);
                 midpointStart=Clock::now();
                 if(delivery){
                     delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),0);midpointAccepted=true;
@@ -1199,11 +1217,12 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                         secondId=delivery->allocate_id();++fgAttempts;auto secondStart=Clock::now();
                         gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,2,true,older);gpuTimer.stop();trackCompletion();
                         midpointCpuMs+=ms(Clock::now()-secondStart);
+                        if(sampleLater)sampleMidpoint(secondId);
                         delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),1);
                     }
                 }
                 else if(present(true)){++generated;midpointAccepted=true;if(!reportedFirstMidpoint){reportedFirstMidpoint=true;std::cout<<"FG: first midpoint accepted (not proof of display)."<<std::endl;}}else ++fgPresentDrops;
-            }else if(first)++warmupFrames;else if(paused)++pausedFrames;else if(cut)++cuts;else {
+            }else if(first)++warmupFrames;else if(paused||mode==1)++pausedFrames;else if(cut)++cuts;else {
                 ++schedulerSkips;if(repeat)++skipRepeat;else ++skipCapacity;
             }
             // Even on legacy chains, do not immediately replace a midpoint.

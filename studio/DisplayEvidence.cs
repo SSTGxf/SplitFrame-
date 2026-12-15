@@ -91,7 +91,7 @@ internal static class DisplayEvidence
         rows.Add(contentShown==0?"Displayed midpoint content sampling unavailable — no sampled midpoint correlated with display.":"Displayed sampled midpoints with >=1% RGB pixels different from each endpoint: "+contentUnique+"/"+contentShown+" (marker region excluded).");
         if(contentShown>0)rows.Add("Displayed sampled midpoints identical to an endpoint: "+endpointIdentical+"/"+contentShown+".");
         if(motionTotal>0)rows.Add("Motion-confidence coverage of correlated samples: "+(100.0*confidentTotal/motionTotal).ToString("0.0",CultureInfo.InvariantCulture)+"% (remaining pixels use endpoint or optional blend fallback).");
-        rows.Add("A midpoint submission may contain fallback pixels; content differences do not establish correct motion or physical monitor scanout.");
+        rows.Add("An intermediate submission may contain fallback pixels. Content samples are taken before optional FG upscaling/sharpening; differences do not establish correct motion or physical monitor scanout.");
         return string.Join(Environment.NewLine,rows);
     }
 }

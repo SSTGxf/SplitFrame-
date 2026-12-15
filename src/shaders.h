@@ -109,7 +109,7 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
                     float3 older=historyImage.Load(int3(bounded(p-da-2*d),0)).rgb;
                     disagreement=max(disagreement,0.5*abs(luminance(older)-luminance(a.rgb)));
                 }
-                if(disagreement>0.22){imageOut[id.xy]=tagged((t<0.5?a:b).rgb,p);return;}
+                if(disagreement>0.22){float3 chosen=t<0.5?a.rgb:b.rgb;imageOut[id.xy]=tagged(chosen,p);return;}
             }
             imageOut[id.xy]=tagged(lerp(a,b,t).rgb,p);
             return;
