@@ -33,3 +33,6 @@ target_compile_features(MirageTestSource PRIVATE cxx_std_20)
 target_compile_definitions(MirageTestSource PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(MirageTestSource PRIVATE /W4 /EHsc /utf-8)
 target_link_libraries(MirageTestSource PRIVATE d3d11 dxgi user32 winmm)
+
+add_test(NAME mirage_warp_output_buffers COMMAND Mirage --output-buffer-test --warp)
+set_tests_properties(mirage_warp_output_buffers PROPERTIES TIMEOUT 90)

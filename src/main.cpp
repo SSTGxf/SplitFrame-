@@ -583,7 +583,7 @@ struct Options {
     bool list=false,test=false,warp=false,automatic=false,fullscreen=false,sameMonitor=false;
     int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720;
     bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
-    bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false;
+    bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false;
     int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent,tracePath;
@@ -609,6 +609,7 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--blocking-present")o.blockingPresent=true;
         else if(a==L"--serial-delivery")o.serialDelivery=true;
         else if(a==L"--delivery-test")o.deliveryTest=true;
+        else if(a==L"--output-buffer-test")o.outputBufferTest=true;
         else if(a==L"--blend-fallback")o.blendFallback=true;
         else if(a==L"--fabric-benchmark")o.fabricBenchmark=true;
         else if(a==L"--hud-scale")o.hudScale=integer();
@@ -633,7 +634,7 @@ static Options parse(int argc,wchar_t** argv) {
     require(o.base>=10&&o.base<=60&&o.duration>=0&&o.source>=-1&&o.fg>=-1,"Invalid option range.");
     require(o.quality>=0&&o.quality<=2&&o.benchWidth>=64&&o.benchWidth<=4096&&o.benchHeight>=64&&o.benchHeight<=4096,"Invalid quality or benchmark dimensions.");
     require(o.transferHeight==-1||o.transferHeight==0||o.transferHeight==540||o.transferHeight==720||o.transferHeight==1080,"Invalid transfer height.");
-    require(!o.warp||o.test||o.benchmark||o.scaleTest||o.fabricBenchmark,"WARP is diagnostic only.");
+    require(!o.warp||o.test||o.benchmark||o.scaleTest||o.fabricBenchmark||o.outputBufferTest,"WARP is diagnostic only.");
     require(o.title.empty()||!o.automatic,"Choose --window or --auto, not both.");
     return o;
 }
@@ -1352,11 +1353,11 @@ int wmain(int argc,wchar_t** argv) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         auto opt=parse(argc,argv);auto all=adapters();
-        if(opt.list||(!opt.test&&!opt.benchmark&&!opt.scaleTest&&!opt.fabricBenchmark&&!opt.deliveryTest&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
+        if(opt.list||(!opt.test&&!opt.benchmark&&!opt.scaleTest&&!opt.fabricBenchmark&&!opt.deliveryTest&&!opt.outputBufferTest&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
         if(opt.warp) {
             require(!opt.deliveryTest,"Shared delivery test requires physical hardware; WARP is not a shared-resource compatibility gate.");
             std::cout<<"WARP synthetic test: no physical hardware validation.\n";
-            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
+            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.outputBufferTest)return output_buffer_test(f);if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
         }
         if(opt.source<0)opt.source=unique_vendor(all,0x1002);
         if(opt.fg<0)opt.fg=unique_vendor(all,0x10de);
@@ -1366,6 +1367,7 @@ int wmain(int argc,wchar_t** argv) {
         require(!(a.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&!(b.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE),"Software adapter not allowed.");
         std::wcout<<L"Source: "<<a.desc.Description<<L"\nFG: "<<b.desc.Description<<L"\n";
         auto s=make_gpu(a.ptr.get(),false),f=make_gpu(b.ptr.get(),false);
+        if(opt.outputBufferTest)return output_buffer_test(f);
         if(opt.deliveryTest)return delivery_test(f,make_gpu(b.ptr.get(),false));
         if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);
         if(opt.scaleTest)return scale_test(s);

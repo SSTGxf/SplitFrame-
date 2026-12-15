@@ -29,6 +29,34 @@ static bool acquire_pair(IDXGIKeyedMutex* mutex,UINT64 key,DWORD timeout=0){
     if(hr!=S_OK)throw std::runtime_error("Shared output keyed-mutex acquisition failed or abandoned.");
     return true;
 }
+// A private output image is reusable only after its own event has completed.
+struct DeliveryOutputBuffer{
+    com_ptr<ID3D11Texture2D> image;
+    com_ptr<ID3D11Query> fence;
+    UINT w=0,h=0;
+    bool pending=false;
+    Clock::time_point submitted{};
+    void init(Gpu const& g){
+        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT,0};
+        check_hresult(g.dev->CreateQuery(&qd,fence.put()));
+    }
+    void prepare(Gpu const& g,UINT width,UINT height){
+        require(!pending,"Attempt to reuse a pending output texture.");
+        if(!image||width!=w||height!=h){image=texture(g,width,height*2,DXGI_FORMAT_R8G8B8A8_UNORM,0);w=width;h=height;}
+    }
+    bool poll(Gpu const& g){
+        if(!pending)return true;
+        BOOL completed=FALSE;
+        auto hr=g.ctx->GetData(fence.get(),&completed,sizeof(completed),D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        check_hresult(hr);
+        if(hr==S_OK&&completed)pending=false;
+        return !pending;
+    }
+    void submit(Gpu const& g){
+        require(!pending,"Attempt to resubmit a pending output fence.");
+        g.ctx->End(fence.get());submitted=Clock::now();pending=true;
+    }
+};
 class FrameDelivery {
     struct Slot{
         // 0 free, 1 producer-owned, 2 published, 3 consumer-owned.
@@ -42,14 +70,7 @@ class FrameDelivery {
     };
     Gpu const& fg;Gpu output;Options opt;
     std::array<Slot,2> slots;
-    struct OutputBuffer{
-        com_ptr<ID3D11Texture2D> image;
-        com_ptr<ID3D11Query> fence;
-        UINT w=0,h=0;
-        bool pending=false;
-        Clock::time_point submitted{};
-    };
-    std::array<OutputBuffer,2> outputBuffers;
+    std::array<DeliveryOutputBuffer,2> outputBuffers;
     std::atomic_uint outputPending{0};
     com_ptr<IDXGISwapChain> swap;
     UINT flags=0,swapW=0,swapH=0;
@@ -96,12 +117,8 @@ class FrameDelivery {
                 DeliveryStats d;d.blocking=blocking;
                 unsigned pending=0;
                 for(auto& buffer:outputBuffers)if(buffer.pending){
-                    BOOL completed=FALSE;
-                    auto hr=output.ctx->GetData(buffer.fence.get(),&completed,sizeof(completed),D3D11_ASYNC_GETDATA_DONOTFLUSH);
-                    check_hresult(hr);
-                    if(hr==S_OK&&completed){
-                        buffer.pending=false;d.gpuWaitMs+=ms(Clock::now()-buffer.submitted);++d.gpuWaits;
-                    }else ++pending;
+                    if(buffer.poll(output)){d.gpuWaitMs+=ms(Clock::now()-buffer.submitted);++d.gpuWaits;}
+                    else ++pending;
                 }
                 outputPending=pending;
                 int freeBuffer=-1;
@@ -109,7 +126,9 @@ class FrameDelivery {
                     auto i=(cursor+n)%outputBuffers.size();if(!outputBuffers[i].pending){freeBuffer=static_cast<int>(i);break;}
                 }
                 if(freeBuffer<0){
-                    if(!blockedAt)blockedAt=Clock::now();
+                    bool waitingPair=false;
+                    for(auto const& slot:slots)if(slot.state.load(std::memory_order_acquire)==2)waitingPair=true;
+                    if(waitingPair&&!blockedAt)blockedAt=Clock::now();
                     if(d.gpuWaits)merge(d);
                     std::this_thread::sleep_for(1ms);continue;
                 }
@@ -132,10 +151,7 @@ class FrameDelivery {
                     check_hresult(s.shared.reader->ReleaseSync(0));s.state.store(0,std::memory_order_release);
                     d.abandoned=1;if(midpoint)d.stale=1;merge(d);continue;
                 }
-                if(!buffer.image||w!=buffer.w||h!=buffer.h){
-                    buffer.image=texture(output,w,h*2,DXGI_FORMAT_R8G8B8A8_UNORM,0);
-                    buffer.w=w;buffer.h=h;
-                }
+                buffer.prepare(output,w,h);
                 output.ctx->CopyResource(buffer.image.get(),s.shared.read.get());
                 output.ctx->Flush();
                 check_hresult(s.shared.reader->ReleaseSync(0));s.state.store(0,std::memory_order_release);
@@ -168,6 +184,12 @@ class FrameDelivery {
                 // A normally queued pair is not stale merely because another is ready.
                 // Only drop a midpoint after it has waited a full source cadence (minimum 100 ms)
                 // AND a newer pair is queued. Preserve chronology and don't starve FG at steady load.
+                // Avoid a burst of real->midpoint submissions from adjacent pairs.
+                // VSync is requested, so pace at most one accepted call per nominal refresh.
+                if(opt.vsync&&!opt.fastLegacy){
+                    auto due=lastAccepted+std::chrono::microseconds(static_cast<int64_t>(refreshMs*1000.0));
+                    while(valid()&&Clock::now()<due)std::this_thread::sleep_for(1ms);
+                }
                 bool newer=false;for(auto const& slot:slots)if(slot.state.load(std::memory_order_acquire)==2)newer=true;
                 auto start=Clock::now();bool midAccepted=false;
                 bool stale=delivery_midpoint_stale(newer,ms(start-published),double(half)/1000.0);
@@ -205,7 +227,7 @@ class FrameDelivery {
                 // at the deadline if no real attempt was made, rather than silently dropping it.
                 if(!realAccepted&&count==0&&valid())realAccepted=attempt(false,allocate_id());
                 if(!realAccepted)++d.abandoned;
-                output.ctx->End(buffer.fence.get());buffer.submitted=Clock::now();buffer.pending=true;
+                buffer.submit(output);
                 outputPending=pending+1;cursor=(static_cast<size_t>(freeBuffer)+1)%outputBuffers.size();
                 output.ctx->Flush();d.blocking=blocking;merge(d);
             }
@@ -215,8 +237,7 @@ class FrameDelivery {
 public:
     FrameDelivery(Gpu const& producer,Gpu consumer,Options const& o,UINT w,UINT h):fg(producer),output(std::move(consumer)),opt(o),swapW(w),swapH(h){
         budget_guard(fg,UINT64(w)*h*4*8);
-        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT,0};
-        for(auto& buffer:outputBuffers)check_hresult(output.dev->CreateQuery(&qd,buffer.fence.put()));
+        for(auto& buffer:outputBuffers)buffer.init(output);
         for(auto& s:slots)s.shared=SharedPair(fg,output,w,h);
         // Preflight actual keyed handoff in both directions, not just OpenSharedResource.
         for(auto& s:slots){
@@ -289,4 +310,37 @@ static int delivery_test(Gpu const& producer,Gpu const& output){
     }
     }
     std::cout<<"DELIVERY TEST: eight same-adapter keyed handoffs each for two and three image planes verified."<<std::endl;return 0;
+}
+
+// WARP-compatible regression of the actual private output-buffer implementation.
+// No swap chain or shared keyed resource is required; this is not a display test.
+static int output_buffer_test(Gpu const& g){
+    constexpr UINT w=64,h=32;
+    std::array<DeliveryOutputBuffer,2> buffers;
+    auto read=texture(g,w,h*2,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
+    std::vector<uint8_t> pixels(size_t(w)*h*2*4);
+    for(auto& b:buffers){b.init(g);b.prepare(g,w,h);}
+    for(unsigned cycle=0;cycle<4;++cycle){
+        for(unsigned i=0;i<buffers.size();++i){
+            auto& b=buffers[i];require(!b.pending,"Output buffer still pending before new submission.");
+            std::fill(pixels.begin(),pixels.end(),static_cast<uint8_t>(cycle*31+i*71));
+            g.ctx->UpdateSubresource(b.image.get(),0,nullptr,pixels.data(),w*4,0);b.submit(g);
+            require(b.pending,"Output fence failed to mark buffer pending.");
+        }
+        // Both may be in flight; only a completed buffer is eligible for reuse.
+        require(buffers[0].pending&&buffers[1].pending,"Independent fence state lost.");
+        g.ctx->Flush();
+        auto deadline=Clock::now()+10s;
+        for(unsigned i=0;i<buffers.size();++i){
+            auto& b=buffers[i];while(!b.poll(g)&&Clock::now()<deadline)std::this_thread::sleep_for(1ms);
+            require(!b.pending,"Output fence timeout.");
+            g.ctx->CopyResource(read.get(),b.image.get());
+            D3D11_MAPPED_SUBRESOURCE map{};check_hresult(g.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&map));
+            bool match=true;auto expected=static_cast<uint8_t>(cycle*31+i*71);
+            for(UINT y=0;y<h*2;++y)for(UINT x=0;x<w*4;++x)
+                if(static_cast<const uint8_t*>(map.pData)[size_t(y)*map.RowPitch+x]!=expected)match=false;
+            g.ctx->Unmap(read.get(),0);require(match,"Rotating output texture data mismatch.");
+        }
+    }
+    std::cout<<"OUTPUT BUFFER TEST: two independently fenced buffers, four rotations, all payloads verified.\n";return 0;
 }
