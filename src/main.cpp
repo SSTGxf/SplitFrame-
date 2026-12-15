@@ -639,6 +639,11 @@ struct EventGuard{
     ~EventGuard(){if(handle)CloseHandle(handle);}
     bool stopped()const{return handle&&WaitForSingleObject(handle,0)==WAIT_OBJECT_0;}
 };
+// A late source frame is not a reason to disable interpolation indefinitely.
+// The bounded producer queue already discards superseded packets.
+static constexpr bool should_interpolate(bool first,bool paused,bool cut){return !first&&!paused&&!cut;}
+static_assert(should_interpolate(false,false,false));
+static_assert(!should_interpolate(true,false,false)&&!should_interpolate(false,true,false)&&!should_interpolate(false,false,true));
 static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gpu const& source,Gpu const& fg) {
     require(GraphicsCaptureSession::IsSupported(),"Windows Graphics Capture unsupported.");
     HWND src=target_window(opt);
@@ -679,6 +684,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     unsigned captured=0,presents=0,dropped=0,generated=0,duplicates=0,cuts=0,gpuCount=0,overBudget=0;
     double transfer=0,pair=0,bytes=0,gpuMs=0,cadence=ms(interval),readbackMs=0,copyMs=0,uploadMs=0,presentMs=0,queueMs=0;
     unsigned presentDrops=0,attempts=0,poor=0,good=0,blackSamples=0;
+    unsigned fgAttempts=0,fgPresentDrops=0,lateFrames=0,warmupFrames=0,pausedFrames=0;
+    bool reportedFirstMidpoint=false;
     bool paused=false,keyWasDown=false,hudKeyWasDown=false;
     RECT lastOverlay{};auto trackAt=Clock::now()-1s;
     GpuTimer gpuTimer(fg);std::vector<uint8_t> prior;
@@ -734,13 +741,14 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             if(!first)cadence=0.8*cadence+0.2*std::clamp(ms(elapsed),ms(interval),200.0);
             bool cut=!prior.empty()&&double(difference(prior,frame->fingerprint))/frame->fingerprint.size()>65.0;
             bool expired=ms(Clock::now()-frame->at)>std::max(100.0,2.0*cadence);
-            if(!first&&!cut&&!paused&&!expired){
-                gpuTimer.start();p->generate(1-next,next,true);gpuTimer.stop();
-                if(present())++generated;
+            if(expired)++lateFrames;
+            if(should_interpolate(first,paused,cut)){
+                ++fgAttempts;gpuTimer.start();p->generate(1-next,next,true);gpuTimer.stop();
+                if(present()){++generated;if(!reportedFirstMidpoint){reportedFirstMidpoint=true;std::cout<<"FG: first midpoint submitted and Present accepted (not proof of visible scanout)."<<std::endl;}}else ++fgPresentDrops;
                 auto half=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(std::min(cadence/2,ms(interval))));
                 // Wait only remaining time after work/Present, not an additional half-frame.
                 if((!opt.vsync||opt.fastLegacy)&&Clock::now()<began+half)std::this_thread::sleep_until(began+half);
-            }else if(!first&&cut)++cuts;
+            }else if(first)++warmupFrames;else if(paused)++pausedFrames;else if(cut)++cuts;
             p->generate(next,next,false);present();pair+=ms(Clock::now()-began);
             prior=std::move(frame->fingerprint);first=false;next=1-next;
         }else std::this_thread::sleep_for(1ms);
@@ -767,6 +775,9 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
               <<","<<dropped<<","<<duplicates<<","<<cuts<<","<<transfer/std::max(1u,captured)
               <<","<<pair/std::max(1u,captured)<<","<<bytes/seconds/1000000.0<<","<<(gpuCount?gpuMs/gpuCount:-1.0)
               <<","<<ss.util<<","<<ss.temp<<","<<fs.util<<","<<fs.temp<<","<<(sb>=0?sb*100:-1)<<","<<(fb>=0?fb*100:-1)<<","<<readbackMs/std::max(1u,captured)<<","<<copyMs/std::max(1u,captured)<<","<<uploadMs/std::max(1u,captured)<<","<<presentMs/std::max(1u,attempts)<<","<<queueMs/std::max(1u,captured)<<","<<presentDrops<<","<<w<<","<<h<<","<<producer.get_arrivals()/seconds<<","<<producer.get_ready()/seconds<<std::endl;
+            if(captured&&generated==0)std::cout<<"FG STATUS zero accepted midpoint presents: captured="<<captured<<" attempted="<<fgAttempts<<" presentRejected="<<fgPresentDrops<<" warmup="<<warmupFrames<<" paused="<<pausedFrames<<" sceneCuts="<<cuts<<" late="<<lateFrames<<std::endl;
+            else if(lateFrames&&fgAttempts)std::cout<<"FG STATUS late source frames="<<lateFrames<<" midpoint attempts="<<fgAttempts<<" accepted="<<generated<<" rejected="<<fgPresentDrops<<std::endl;
+            fgAttempts=fgPresentDrops=lateFrames=warmupFrames=pausedFrames=0;
             captured=presents=dropped=generated=duplicates=cuts=gpuCount=0;transfer=pair=bytes=gpuMs=readbackMs=copyMs=uploadMs=presentMs=queueMs=0;presentDrops=attempts=0;lastLog=end;
         }
     }
