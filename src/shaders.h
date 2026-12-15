@@ -10,6 +10,14 @@ RWTexture2D<float4> imageOut : register(u1);
 int2 bounded(int2 p) {
     return clamp(p, int2(0,0), int2(int(width)-1,int(height)-1));
 }
+float4 tagged(float3 c,int2 p) {
+    if(padding.x!=0 && p.x<min(width,64u) && p.y<min(height,24u)){
+        if(padding.x==1)return float4(0,1,0,1);
+        if(padding.x==2)return float4(0.65,0,1,1);
+        if(padding.x==3)return float4(1,1,0,1);
+    }
+    return float4(c,1);
+}
 float luminance(float3 c) { return dot(c, float3(0.2126,0.7152,0.0722)); }
 float cost(int2 origin, int2 d, int stride) {
     float err = 0;
@@ -75,12 +83,12 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
             int2 d=int2(m.xy);
             float4 a=prevImage.Load(int3(bounded(p-d),0));
             float4 b=nextImage.Load(int3(bounded(p+d),0));
-            imageOut[id.xy]=float4(lerp(a,b,0.5).rgb,1.0);
+            imageOut[id.xy]=tagged(lerp(a,b,0.5).rgb,p);
             return;
         }
     }
     // Real and low-confidence frames only need one input fetch.
-    imageOut[id.xy]=float4(nextImage.Load(int3(p,0)).rgb,1.0);
+    imageOut[id.xy]=tagged(nextImage.Load(int3(p,0)).rgb,p);
 }
 
 // Source GPU downsampling, before PCIe readback. Store BGRA bytes in an RGBA UAV.
