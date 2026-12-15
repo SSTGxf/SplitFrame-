@@ -40,6 +40,23 @@ jobs:
             }
           }
           $results | Export-Csv -NoTypeInformation multiplier-benchmark.csv
+      - name: Fermi cache estimator workload (WARP only)
+        shell: pwsh
+        run: |
+          $results = @()
+          foreach ($cache in @(0,1)) {
+            for ($sample = 0; $sample -lt 4; $sample++) {
+              $args = @('--benchmark','--warp','--width','960','--height','540','--quality','0')
+              if ($cache -eq 1) { $args += '--fermi-cache' }
+              $lines = & build/Release/Mirage.exe @args
+              if ($LASTEXITCODE -ne 0) { throw "Fermi cache benchmark failed" }
+              $bench = $lines | Where-Object { $_ -match '^BENCH ' } | Select-Object -Last 1
+              if (!$bench) { throw "Missing BENCH output" }
+              $v = ($bench -replace '^BENCH ','').Split(',')
+              if ($sample -gt 0) { $results += [PSCustomObject]@{ cache=$cache;sample=$sample;upload_ms=$v[2];compute_readback_wall_ms=$v[3];backend='WARP' } }
+            }
+          }
+          $results | Export-Csv -NoTypeInformation fermi-cache-benchmark.csv
       - name: Validate Studio UI and message bridge contract
         run: node studio/test-ui.cjs
       - name: Test independent display evidence parser
@@ -58,6 +75,7 @@ jobs:
           Copy-Item build/Release/MirageTestSource.exe out/
           Copy-Item README.md out/
           Copy-Item multiplier-benchmark.csv out/
+          Copy-Item fermi-cache-benchmark.csv out/
           Copy-Item PresentMon.exe out/
           Copy-Item third_party/PresentMon-LICENSE.txt out/
           (Get-FileHash out/*.exe -Algorithm SHA256 | Format-Table -AutoSize | Out-String) | Set-Content out/SHA256.txt

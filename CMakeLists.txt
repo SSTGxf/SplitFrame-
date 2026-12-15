@@ -43,3 +43,6 @@ set_tests_properties(mirage_warp_post mirage_warp_triple_benchmark PROPERTIES TI
 
 add_test(NAME mirage_warp_fermi_cache_benchmark COMMAND Mirage --benchmark --warp --width 128 --height 96 --fermi-cache)
 set_tests_properties(mirage_warp_fermi_cache_benchmark PROPERTIES TIMEOUT 90)
+
+add_test(NAME mirage_warp_fermi_native_pool COMMAND Mirage --native-test --warp)
+set_tests_properties(mirage_warp_fermi_native_pool PROPERTIES TIMEOUT 90)

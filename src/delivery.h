@@ -424,6 +424,44 @@ public:
     void set_visible(bool v){visible=v;++epoch;if(native&&!v)native_clear();}
     DeliveryStats take_stats(){std::lock_guard lock(mutex);auto result=stats;stats=DeliveryStats{};stats.blocking=result.blocking;return result;}
     void check_failure(){std::lock_guard lock(mutex);if(failure)std::rethrow_exception(failure);}
+    // Exercises the actual native allocator, publication and retirement without
+    // relying on desktop composition or a physical display in CI.
+    int test_native_pool(){
+        require(native&&atlasPlanes==3,"Native triple diagnostic requires 3x.");
+        constexpr UINT w=64,h=32;
+        auto input=texture(fg,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0);
+        auto read=texture(fg,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
+        std::vector<uint8_t> pixels(size_t(w)*h*4);
+        for(unsigned round=0;round<4;++round){
+            int slot=reserve();require(slot>=0&&prepare(slot,w,h),"Native reservation failed.");
+            for(UINT phase=0;phase<3;++phase){
+                std::fill(pixels.begin(),pixels.end(),static_cast<uint8_t>(round*17+phase*53));
+                fg.ctx->UpdateSubresource(input.get(),0,nullptr,pixels.data(),w*4,0);
+                copy_image(slot,input.get(),phase);
+            }
+            auto mid=allocate_id(),second=allocate_id();publish(slot,round+1,mid,second,false,false,25000,Clock::now());
+            unsigned checked=0;
+            for(unsigned phase:{1u,2u,0u}){
+                NativeImage* found=nullptr;for(auto& img:nativeImages)if(img.state==2&&img.phase==phase)found=&img;
+                require(found!=nullptr,"Native phase missing.");
+                fg.ctx->CopyResource(read.get(),found->buffer.image.get());
+                D3D11_MAPPED_SUBRESOURCE map{};check_hresult(fg.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&map));
+                bool match=true;auto expected=static_cast<uint8_t>(round*17+(phase?phase-1:2)*53);
+                for(UINT row=0;row<h;++row)for(UINT x=0;x<w*4;++x)if(static_cast<const uint8_t*>(map.pData)[size_t(row)*map.RowPitch+x]!=expected)match=false;
+                fg.ctx->Unmap(read.get(),0);require(match,"Native phase payload mismatch.");
+                native_retire(*found);++checked;
+            }
+            require(checked==3,"Native phase count mismatch.");
+            auto deadline=Clock::now()+10s;while(nativeCount()&&Clock::now()<deadline){native_poll();std::this_thread::sleep_for(1ms);}
+            require(nativeCount()==0,"Native texture fence retirement timed out.");
+        }
+        // Two real frames maximum, even with spare physical buffers.
+        for(unsigned i=0;i<2;++i){int slot=reserve();require(slot>=0&&prepare(slot,w,h),"Native queue reservation failed.");copy_image(slot,input.get(),2);publish(slot,10+i,0,0,false,false,25000,Clock::now());}
+        require(reserve()<0,"Native admission exceeded two queued real frames.");native_clear();
+        auto deadline=Clock::now()+10s;while(nativeCount()&&Clock::now()<deadline){native_poll();std::this_thread::sleep_for(1ms);}
+        require(nativeCount()==0,"Native queue cleanup timed out.");
+        std::cout<<"FERMI NATIVE TEST: three independent phases, payloads, query retirement and queue bound verified.\n";return 0;
+    }
     void shutdown(){
         if(native){if(nativeTrace.is_open()){nativeTrace.flush();nativeTrace.close();}return;}
         if(!worker.joinable())return;
@@ -433,6 +471,9 @@ public:
         worker.join();
     }
 };
+static int native_test(Gpu const& g){
+    Options o;o.fermiNative=true;o.multiplier=3;FrameDelivery delivery(g,g,o,64,32);return delivery.test_native_pool();
+}
 static int delivery_test(Gpu const& producer,Gpu const& output){
     constexpr UINT w=64,h=32;
     auto input=texture(producer,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0);

@@ -809,12 +809,13 @@ class CaptureProducer {
             std::vector<uint8_t> prior;
             ReadbackAdmission admission;
             LARGE_INTEGER frequency{};QueryPerformanceFrequency(&frequency);
-            int64_t priorSourceTicks=0;
+            int64_t priorSourceTicks=0;Clock::time_point priorArrival{};
             auto observe=[&](Direct3D11CaptureFrame const& frame){
-                auto now=Clock::now();
+                auto now=Clock::now();double arrivalDelta=priorArrival==Clock::time_point{}?0:ms(now-priorArrival);priorArrival=now;
+                auto fallback=[&](){if(arrivalDelta>=1&&arrivalDelta<=500&&timestampSamples.load()==0){double old=sourceCadence.load();sourceCadence=old>0?0.85*old+0.15*arrivalDelta:arrivalDelta;}return now;};
                 try{
                     auto ticks=frame.SystemRelativeTime().count(); // 100 ns QPC-relative units
-                    if(ticks<=0||frequency.QuadPart<=0)return now;
+                    if(ticks<=0||frequency.QuadPart<=0)return fallback();
                     if(priorSourceTicks&&ticks>priorSourceTicks){
                         double delta=double(ticks-priorSourceTicks)/10000.0;
                         if(delta>=1&&delta<=500){
@@ -825,7 +826,7 @@ class CaptureProducer {
                     LARGE_INTEGER current{};QueryPerformanceCounter(&current);
                     double age=double(current.QuadPart)*1000.0/double(frequency.QuadPart)-double(ticks)/10000.0;
                     if(age>=0&&age<5000)return now-std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(age));
-                }catch(winrt::hresult_error const&){}
+                }catch(winrt::hresult_error const&){return fallback();}
                 return now;
             };
             auto resetPressure=[&](){admission=ReadbackAdmission{};pendingLimit=3;ring->set_pending_limit(3);};
@@ -1547,7 +1548,7 @@ int wmain(int argc,wchar_t** argv) {
         if(opt.warp) {
             require(!opt.deliveryTest,"Shared delivery test requires physical hardware; WARP is not a shared-resource compatibility gate.");
             std::cout<<"WARP synthetic test: no physical hardware validation.\n";
-            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.nativeTest)return output_buffer_test(f);if(opt.postTest)return post_test(f);if(opt.outputBufferTest)return output_buffer_test(f);if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
+            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.nativeTest)return native_test(f);if(opt.postTest)return post_test(f);if(opt.outputBufferTest)return output_buffer_test(f);if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
         }
         if(opt.source<0)opt.source=unique_vendor(all,0x1002);
         if(opt.fg<0)opt.fg=unique_vendor(all,0x10de);
@@ -1557,7 +1558,7 @@ int wmain(int argc,wchar_t** argv) {
         require(!(a.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&!(b.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE),"Software adapter not allowed.");
         std::wcout<<L"Source: "<<a.desc.Description<<L"\nFG: "<<b.desc.Description<<L"\n";
         auto s=make_gpu(a.ptr.get(),false),f=make_gpu(b.ptr.get(),false);
-        if(opt.nativeTest)return output_buffer_test(f);if(opt.postTest)return post_test(f);if(opt.outputBufferTest)return output_buffer_test(f);
+        if(opt.nativeTest)return native_test(f);if(opt.postTest)return post_test(f);if(opt.outputBufferTest)return output_buffer_test(f);
         if(opt.deliveryTest)return delivery_test(f,make_gpu(b.ptr.get(),false));
         if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);
         if(opt.scaleTest)return scale_test(s);
