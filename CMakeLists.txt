@@ -14,3 +14,7 @@ set_tests_properties(mirage_warp_motion PROPERTIES TIMEOUT 90)
 
 add_test(NAME mirage_warp_benchmark COMMAND Mirage --benchmark --warp --width 128 --height 96)
 set_tests_properties(mirage_warp_benchmark PROPERTIES TIMEOUT 90)
+
+add_test(NAME mirage_warp_balanced COMMAND Mirage --self-test --warp --quality 1)
+add_test(NAME mirage_warp_quality COMMAND Mirage --self-test --warp --quality 2)
+set_tests_properties(mirage_warp_balanced mirage_warp_quality PROPERTIES TIMEOUT 90)

@@ -25,6 +25,7 @@ public sealed class Profile
     public string FG {get;set;} = "";
     public int Quality {get;set;} = 0;
     public int Cap {get;set;} = 60;
+    public string Output {get;set;} = "";
     public bool Fullscreen {get;set;}
     public bool Auto {get;set;}
     public override string ToString() => Name;
@@ -55,6 +56,7 @@ internal sealed class Studio : Form
     readonly string engine=Path.Combine(AppContext.BaseDirectory,"Mirage.exe");
     Preferences prefs=new();
     readonly List<Adapter> adapters=new();
+    readonly Dictionary<int,List<string>> outputs=new();
     readonly List<GameWindow> windows=new();
     readonly List<string> csv=new();
     readonly Queue<float> captureHistory=new(), presentHistory=new();
@@ -65,11 +67,11 @@ internal sealed class Studio : Form
     readonly System.Windows.Forms.Timer timer=new(){Interval=1500};
     readonly NotifyIcon tray=new();
     readonly TextBox log=new(){Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,Height=190,Dock=DockStyle.Top};
-    readonly Label capture=new(), generated=new(), presented=new(), transfer=new(), pair=new(), dropped=new(), throughput=new(), gpuTime=new();
+    readonly Label capture=new(), generated=new(), presented=new(), transfer=new(), pair=new(), dropped=new(), throughput=new(), gpuTime=new(), sourceSensors=new(), fgSensors=new();
     readonly Label activeGame=new();
     readonly Panel chart=new(){Height=150,Dock=DockStyle.Top};
     ListBox? games;
-    ComboBox? sourceBox,fgBox,windowBox,qualityBox;
+    ComboBox? sourceBox,fgBox,windowBox,qualityBox,outputBox;
     NumericUpDown? capBox;
     CheckBox? fullBox,autoProfile;
     TextBox? nameBox,exeBox,hardwareText;
@@ -148,7 +150,7 @@ internal sealed class Studio : Form
         current=title;crumb.Text="STUDIO  /  "+title;
         foreach(var kv in nav){kv.Value.BackColor=kv.Key==title?Color.FromArgb(39,34,56):Side;kv.Value.ForeColor=kv.Key==title?Accent:Muted;}
         page.SuspendLayout();page.Controls.Clear();page.Padding=new Padding(26);
-        sourceBox=fgBox=windowBox=qualityBox=null;games=null;nameBox=exeBox=hardwareText=null;capBox=null;fullBox=autoProfile=null;startButton=null;
+        sourceBox=fgBox=windowBox=qualityBox=outputBox=null;games=null;nameBox=exeBox=hardwareText=null;capBox=null;fullBox=autoProfile=null;startButton=null;
         Add(page,Label(title,24));Add(page,Label(title switch{"Dashboard"=>"External frame generation • live engine metrics","Games"=>"Manage executable profiles and select running windows","Frame Generation"=>"Assign GPU roles and tune Mirage","Hardware"=>"Enumerate hardware and run real compatibility tests",_=>"Application preferences and automation"},10,Muted));
         switch(title){case "Dashboard":Dashboard();break;case "Games":Games();break;case "Frame Generation":FrameGeneration();break;case "Hardware":Hardware();break;default:Settings();break;}
         page.ResumeLayout();RefreshStatus();
@@ -159,10 +161,10 @@ internal sealed class Studio : Form
         startButton=Button("Start frame generation");startButton.Click+=(_,_)=>{if(worker!=null)Stop(true);else StartSelected();};
         var quick=Button("Select game",false);quick.Click+=(_,_)=>ShowPage("Games");
         Add(page,Card("MIRAGE • 2× interpolation",activeGame,Row(startButton,quick)));
-        foreach(var l in new[]{capture,generated,presented,transfer,pair,dropped,throughput,gpuTime}){l.AutoSize=true;l.Font=new Font("Segoe UI",12);l.ForeColor=TextColor;}
-        Add(page,Card("LIVE ENGINE TELEMETRY",Row(capture,generated,presented),Row(transfer,pair,dropped,throughput,gpuTime),chart,Label("Purple: unique captures/s   •   Green: successful Present calls/s (not scanout FPS)",9,Muted)));
+        foreach(var l in new[]{capture,generated,presented,transfer,pair,dropped,throughput,gpuTime,sourceSensors,fgSensors}){l.AutoSize=true;l.Font=new Font("Segoe UI",12);l.ForeColor=TextColor;}
+        Add(page,Card("LIVE ENGINE TELEMETRY",Row(capture,generated,presented),Row(transfer,pair,dropped,throughput,gpuTime),Row(sourceSensors,fgSensors),chart,Label("Purple: unique captures/s   •   Green: successful Present calls/s (not scanout FPS)",9,Muted)));
         var export=Button("Export session CSV",false);export.Click+=(_,_)=>Export();
-        Add(page,Card("DIAGNOSTICS",Label("Capture and presentation counts are not game-native FPS. GPU usage, temperature and display scanout are not reported by this build.",9,Muted),log,Row(export)));
+        Add(page,Card("DIAGNOSTICS",Label("Capture and presentation counts are not game-native FPS. GPU vendor sensors and local process VRAM budget utilization appear when supported; no measured scanout rate.",9,Muted),log,Row(export)));
         UpdateMetrics(null);
     }
     void Games()
@@ -187,14 +189,14 @@ internal sealed class Studio : Form
     }
     void FrameGeneration()
     {
-        sourceBox=Combo();fgBox=Combo();
+        sourceBox=Combo();fgBox=Combo();outputBox=Combo();fgBox.SelectedIndexChanged+=(_,_)=>LoadOutputs();
         var swap=Button("Swap GPU roles",false);swap.Click+=(_,_)=>{int i=sourceBox.SelectedIndex;sourceBox.SelectedIndex=fgBox.SelectedIndex;fgBox.SelectedIndex=i;};
-        qualityBox=Combo();qualityBox.Items.AddRange(new object[]{"Performance • ±8 half-pixels / step 4","Balanced • ±12 / step 4","Quality • ±16 / step 2"});
+        qualityBox=Combo();qualityBox.Items.AddRange(new object[]{"Performance • 32px motion blocks, ±8","Balanced • adaptive 16/32px, ±12","Quality • ±16 / step 2"});
         capBox=new NumericUpDown{Minimum=10,Maximum=60,Value=60,Width=100,BackColor=PanelColor,ForeColor=TextColor};
         fullBox=Check("Fullscreen on separate FG-connected display",false);
         var save=Button("Save configuration");save.Click+=(_,_)=>{CommitProfile();Append("Configuration saved. Restart capture to apply.");};
         Add(page,Card("GPU ASSIGNMENT",Label("Capture / source adapter"),Row(sourceBox),Label("Interpolation adapter"),Row(fgBox),Row(swap),Label("Selected capture adapter is not proof of actual game render adapter.",9,Muted)));
-        Add(page,Card("INTERPOLATION",Label("Multiplier: 2× (fixed)"),Label("Motion search preset"),Row(qualityBox),Label("Maximum unique capture sampling FPS (source-driven)"),Row(capBox),fullBox,Label("Native capture resolution. Same-monitor full-screen is intentionally not enabled in Studio.",9,Muted),Row(save)));
+        Add(page,Card("INTERPOLATION",Label("Multiplier: 2× (fixed)"),Label("Motion search preset"),Row(qualityBox),Label("Maximum unique capture sampling FPS (source-driven)"),Row(capBox),Label("FG output display"),Row(outputBox),fullBox,Label("Native output resolution; motion-map resolution varies by preset. Same-monitor full-screen is intentionally not enabled in Studio.",9,Muted),Row(save)));
         LoadProfile();
     }
     void Hardware()
@@ -204,7 +206,7 @@ internal sealed class Studio : Form
         var test=Button("GPU compatibility test");test.Click+=(_,_)=>StartDiagnostic(false,1280,720);
         var b720=Button("Benchmark 720p",false);b720.Click+=(_,_)=>StartDiagnostic(true,1280,720);
         var b1080=Button("Benchmark 1080p",false);b1080.Click+=(_,_)=>StartDiagnostic(true,1920,1080);
-        Add(page,Card("DETECTED ADAPTERS",hardwareText,Row(refresh),Label("PCIe PnP snapshot is shown where supported (may idle down). GPU temperature and utilization are unavailable in this backend. Verify loaded link with GPU-Z.",9,Muted)));
+        Add(page,Card("DETECTED ADAPTERS",hardwareText,Row(refresh),Label("PCIe PnP snapshot is shown where supported (may idle down). GPU temperature and utilization are optional vendor-driver readings; unsupported sensors are blank. Verify loaded link with GPU-Z.",9,Muted)));
         Add(page,Card("VALIDATION • selected profile GPU pair",Row(test,b720,b1080),Label("Benchmark reports blocking transfer CPU wall time and synchronized generation + readback; not PCIe link speed or game performance.",9,Muted),log));
     }
     void Settings()
@@ -237,12 +239,17 @@ internal sealed class Studio : Form
             sourceBox.Items.Clear();fgBox.Items.Clear();
             foreach(var a in adapters){sourceBox.Items.Add(a);fgBox.Items.Add(a);}
             sourceBox.SelectedIndex=FindAdapter(p?.Source,"vendor=0x1002");
-            fgBox.SelectedIndex=FindAdapter(p?.FG,"vendor=0x10de");
+            fgBox.SelectedIndex=FindAdapter(p?.FG,"vendor=0x10de");LoadOutputs();
         }
         if(qualityBox!=null)qualityBox.SelectedIndex=Math.Clamp(p?.Quality??0,0,2);
         if(capBox!=null)capBox.Value=Math.Clamp(p?.Cap??60,10,60);
         if(fullBox!=null)fullBox.Checked=p?.Fullscreen??false;
         loading=false;
+    }
+    void LoadOutputs(){
+        if(outputBox==null)return;outputBox.Items.Clear();outputBox.Items.Add("Automatic / separate display preferred");
+        if(fgBox?.SelectedItem is Adapter a&&outputs.TryGetValue(a.Index,out var list))foreach(var o in list)outputBox.Items.Add(o);
+        int i=outputBox.Items.IndexOf(Selected?.Output??"");outputBox.SelectedIndex=i>=0?i:0;
     }
     int FindAdapter(string? identity,string vendor)
     {
@@ -261,6 +268,7 @@ internal sealed class Studio : Form
         if(qualityBox!=null&&qualityBox.SelectedIndex>=0)p.Quality=qualityBox.SelectedIndex;
         if(capBox!=null)p.Cap=(int)capBox.Value;
         if(fullBox!=null)p.Fullscreen=fullBox.Checked;
+        if(outputBox!=null)p.Output=outputBox.SelectedIndex>0?outputBox.SelectedItem?.ToString()??"":"";
         SavePrefs();
     }
     void AddGame()
@@ -314,9 +322,11 @@ internal sealed class Studio : Form
             using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
             try{await p.WaitForExitAsync(timeout.Token);}catch{if(!p.HasExited)p.Kill(true);throw;}
             hardware=await outTask;string errors=await errTask;if(p.ExitCode!=0)throw new InvalidOperationException(errors);
-            adapters.Clear();
+            adapters.Clear();outputs.Clear();int adapterIndex=-1;
             foreach(var line in hardware.Split('\n')){
                 var m=Regex.Match(line.Trim(),@"^(\d+): (.+?)(?: dedicated MiB=)(\d+)(.*)$");
+                if(m.Success)adapterIndex=int.Parse(m.Groups[1].Value);
+                else if(adapterIndex>=0&&line.Trim().StartsWith("output ")){var o=line.Trim()[7..].Split(" (")[0];if(!outputs.ContainsKey(adapterIndex))outputs[adapterIndex]=new();outputs[adapterIndex].Add(o);}
                 if(m.Success&&!line.Contains("[software]")){
                     var id=m.Groups[2].Value;
                     adapters.Add(new Adapter(int.Parse(m.Groups[1].Value),m.Groups[1].Value+": "+id+" • "+m.Groups[3].Value+" MiB",id));
@@ -345,9 +355,9 @@ internal sealed class Studio : Form
     {
         if(!Pair(p,out int s,out int f))return;
         var args=new List<string>{"--hwnd",w.Handle.ToString(CultureInfo.InvariantCulture),"--source",s.ToString(),"--fg",f.ToString(),"--quality",p.Quality.ToString(),"--base-fps",p.Cap.ToString()};
-        if(p.Fullscreen)args.Add("--fullscreen");
+        if(p.Fullscreen)args.Add("--fullscreen");if(!string.IsNullOrEmpty(p.Output))args.AddRange(new[]{"--output",p.Output});
         targetPid=w.Pid;manualProfile=p;csv.Clear();captureHistory.Clear();presentHistory.Clear();lastMetric="Waiting for capture…";
-        csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,readback_queue_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms");
+        csv.Add("utc,captured_unique_fps,interpolation_present_fps,present_calls_fps,skipped,probable_duplicates,cuts,readback_queue_cpu_ms,pair_wall_ms,frame_payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_process_budget_pct,fg_process_budget_pct");
         Run(args,false);
         if(worker==null)targetPid=0;
     }
@@ -426,13 +436,16 @@ internal sealed class Studio : Form
     void UpdateMetrics(string? data)
     {
         var v=(data??lastMetric).Split(',');
-        double[] n=new double[10];
-        bool valid=v.Length==10;
-        if(valid)for(int i=0;i<10;i++)valid &= double.TryParse(v[i],NumberStyles.Float,CultureInfo.InvariantCulture,out n[i]);
+        double[] n=new double[16];
+        bool valid=v.Length==16;
+        if(valid)for(int i=0;i<16;i++)valid &= double.TryParse(v[i],NumberStyles.Float,CultureInfo.InvariantCulture,out n[i]);
         string V(int i)=>valid?n[i].ToString("0.0",CultureInfo.InvariantCulture):"—";
         capture.Text="CAPTURE  "+V(0)+" fps     ";generated.Text="FG  "+V(1)+" fps     ";presented.Text="PRESENT  "+V(2)+" fps";
         dropped.Text="SKIPPED  "+V(3)+"     ";transfer.Text="TRANSFER  "+V(6)+" ms     ";pair.Text="PAIR  "+V(7)+" ms     ";throughput.Text="PAYLOAD  "+V(8)+" MB/s     ";gpuTime.Text="FG GPU  "+(valid&&n[9]>=0?V(9):"—")+" ms";
         if(valid&&data!=null){captureHistory.Enqueue((float)n[0]);presentHistory.Enqueue((float)n[2]);while(captureHistory.Count>90)captureHistory.Dequeue();while(presentHistory.Count>90)presentHistory.Dequeue();}
+        string Sensor(int i)=>valid&&n[i]>=0?V(i):"—";
+        sourceSensors.Text="SOURCE  "+Sensor(10)+"% / "+Sensor(11)+"°C / budget "+Sensor(14)+"%     ";
+        fgSensors.Text="FG  "+Sensor(12)+"% / "+Sensor(13)+"°C / budget "+Sensor(15)+"%";
         chart.Invalidate();
     }
     void DrawChart(object? sender,PaintEventArgs e)
