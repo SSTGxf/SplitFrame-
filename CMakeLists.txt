@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(SplitFrame VERSION 0.4.4 LANGUAGES CXX)
+project(SplitFrame VERSION 0.4.4.1 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Mirage requires Windows and MSVC with a recent Windows SDK.")
 endif()
@@ -24,3 +24,6 @@ set_tests_properties(mirage_warp_downscale PROPERTIES TIMEOUT 90)
 
 add_test(NAME mirage_warp_compare COMMAND Mirage --compare --warp --width 128 --height 96)
 set_tests_properties(mirage_warp_compare PROPERTIES TIMEOUT 90)
+
+add_test(NAME mirage_warp_fabric COMMAND Mirage --fabric-benchmark --warp --width 160 --height 96)
+set_tests_properties(mirage_warp_fabric PROPERTIES TIMEOUT 90)

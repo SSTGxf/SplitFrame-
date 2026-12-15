@@ -214,7 +214,8 @@ struct Pipeline {
     com_ptr<ID3D11UnorderedAccessView> motionWrite,resultWrite;
     com_ptr<ID3D11ComputeShader> estimate,estimateFast,interpolate;
     com_ptr<ID3D11Buffer> constants;
-    Pipeline(Gpu const& s,Gpu const& f,UINT width,UINT height,bool diagnostic=true):source(s),fg(f),w(width),h(height),
+    bool dynamicUpload=false;
+    Pipeline(Gpu const& s,Gpu const& f,UINT width,UINT height,bool diagnostic=true,bool preferDynamic=true):source(s),fg(f),w(width),h(height),
       bw((w+15)/16),bh((h+15)/16) {
         require(w>0&&h>0&&w<=4096&&h<=4096,"Unsupported capture dimensions.");
         // Conservative allocation preflight; not a reservation or a complete WDDM budget controller.
@@ -222,7 +223,22 @@ struct Pipeline {
         if(diagnostic)budget_guard(s,frameBytes*2);
         budget_guard(f,frameBytes*6+UINT64(bw)*bh*16);
         if(diagnostic)stage=texture(s,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,0,true);
-        for(int i=0;i<2;++i) {
+        // Fabric: let the driver rename the input allocation on WRITE_DISCARD.
+        // This avoids UpdateSubresource's possible contention-induced temporary copy.
+        if(preferDynamic){
+            D3D11_TEXTURE2D_DESC d{};d.Width=w;d.Height=h;d.MipLevels=1;d.ArraySize=1;
+            d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;d.SampleDesc.Count=1;d.Usage=D3D11_USAGE_DYNAMIC;
+            d.BindFlags=D3D11_BIND_SHADER_RESOURCE;d.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+            dynamicUpload=true;
+            for(int i=0;i<2;++i){
+                if(FAILED(f.dev->CreateTexture2D(&d,nullptr,frames[i].put()))||
+                   FAILED(f.dev->CreateShaderResourceView(frames[i].get(),nullptr,input[i].put()))){
+                    dynamicUpload=false;break;
+                }
+            }
+        }
+        if(!dynamicUpload)for(int i=0;i<2;++i){
+            input[i]=nullptr;frames[i]=nullptr;
             frames[i]=texture(f,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,D3D11_BIND_SHADER_RESOURCE);
             input[i]=srv(f,frames[i].get());
         }
@@ -235,8 +251,16 @@ struct Pipeline {
         check_hresult(f.dev->CreateBuffer(&d,nullptr,constants.put()));
     }
     UINT quality=0,block=16;bool fastKernel=true;
-    void upload_cpu(const uint8_t* bytes,int slot) {
-        fg.ctx->UpdateSubresource(frames[slot].get(),0,nullptr,bytes,w*4,0);
+    void upload_cpu(const uint8_t* bytes,int slot,UINT pitch=0) {
+        if(!pitch)pitch=w*4;
+        if(dynamicUpload){
+            D3D11_MAPPED_SUBRESOURCE map{};
+            check_hresult(fg.ctx->Map(frames[slot].get(),0,D3D11_MAP_WRITE_DISCARD,0,&map));
+            const size_t row=size_t(w)*4;
+            if(map.RowPitch==row&&pitch==row)std::memcpy(map.pData,bytes,row*h);
+            else for(UINT y=0;y<h;++y)std::memcpy(static_cast<uint8_t*>(map.pData)+size_t(y)*map.RowPitch,bytes+size_t(y)*pitch,row);
+            fg.ctx->Unmap(frames[slot].get(),0);
+        }else fg.ctx->UpdateSubresource(frames[slot].get(),0,nullptr,bytes,pitch,0);
         check_hresult(fg.dev->GetDeviceRemovedReason());
     }
     double upload(ID3D11Texture2D* src,int slot) {
@@ -247,7 +271,8 @@ struct Pipeline {
         source.ctx->CopySubresourceRegion(stage.get(),0,0,0,0,src,0,&box);
         D3D11_MAPPED_SUBRESOURCE m{};
         check_hresult(source.ctx->Map(stage.get(),0,D3D11_MAP_READ,0,&m));
-        fg.ctx->UpdateSubresource(frames[slot].get(),0,nullptr,m.pData,m.RowPitch,0);
+        try{upload_cpu(static_cast<const uint8_t*>(m.pData),slot,m.RowPitch);}
+        catch(...){source.ctx->Unmap(stage.get(),0);throw;}
         source.ctx->Unmap(stage.get(),0);
         check_hresult(source.dev->GetDeviceRemovedReason());
         check_hresult(fg.dev->GetDeviceRemovedReason());
@@ -306,7 +331,9 @@ class ReadbackRing {
     struct Entry {com_ptr<ID3D11Texture2D> texture;Clock::time_point at;};
     std::array<Entry,3> slots;
     std::deque<size_t> queue;
+    size_t pendingLimit=3;
 public:
+    void set_pending_limit(size_t limit){pendingLimit=std::clamp(limit,size_t(1),slots.size());}
     ReadbackRing(Gpu const& gpu,UINT width,UINT height,int limit=0):g(gpu),iw(width),ih(height){
         auto size=transfer_size(iw,ih,limit);w=size.first;h=size.second;scaled=w!=iw||h!=ih;
         require(w>0&&h>0&&iw<=8192&&ih<=8192&&w<=4096&&h<=4096,"Unsupported capture size.");
@@ -323,7 +350,7 @@ public:
     }
     void recycle(std::vector<uint8_t>&& pixels){if(recycled.size()<4)recycled.push_back(std::move(pixels));}
     bool enqueue(ID3D11Texture2D* input,Clock::time_point at){
-        if(queue.size()==slots.size())return false;
+        if(queue.size()>=pendingLimit)return false;
         D3D11_TEXTURE2D_DESC d{};input->GetDesc(&d);
         require(d.Width>=iw&&d.Height>=ih&&d.Format==DXGI_FORMAT_B8G8R8A8_UNORM&&d.SampleDesc.Count==1,"Unexpected source texture.");
         size_t i=0;while(std::find(queue.begin(),queue.end(),i)!=queue.end())++i;
@@ -341,7 +368,7 @@ public:
         }else g.ctx->CopySubresourceRegion(slots[i].texture.get(),0,0,0,0,input,0,&box);
         g.ctx->Flush();slots[i].at=at;queue.push_back(i);return true;
     }
-    std::optional<Captured> poll(bool newest=false,unsigned* superseded=nullptr){
+    std::optional<Captured> poll(bool newest=false,unsigned* superseded=nullptr,const std::vector<uint8_t>* dedupePrior=nullptr){
         if(queue.empty())return {};
         D3D11_MAPPED_SUBRESOURCE m{};
         size_t selected=newest?queue.size()-1:0;
@@ -356,15 +383,19 @@ public:
         auto& s=slots[queue[selected]];
         struct Unmap {ID3D11DeviceContext* c;ID3D11Texture2D* t;~Unmap(){c->Unmap(t,0);}} unmap{g.ctx.get(),s.texture.get()};
         Captured f;f.w=w;f.h=h;f.at=s.at;f.readbackMs=ms(Clock::now()-s.at);auto copyStart=Clock::now();
-        if(!recycled.empty()){f.pixels=std::move(recycled.back());recycled.pop_back();}
         size_t pitch=size_t(w)*4;
-        f.pixels.resize(pitch*h);
-        if(m.RowPitch==pitch)std::memcpy(f.pixels.data(),m.pData,pitch*h);
-        else for(UINT y=0;y<h;++y)std::memcpy(f.pixels.data()+y*pitch,static_cast<uint8_t*>(m.pData)+size_t(y)*m.RowPitch,pitch);
+        auto mapped=static_cast<const uint8_t*>(m.pData);
         f.fingerprint.reserve(32*18*3);
         for(UINT y=0;y<18;++y)for(UINT x=0;x<32;++x){
-            auto p=f.pixels.data()+size_t(y*h/18)*pitch+size_t(x*w/32)*4;
+            auto p=mapped+size_t(y*h/18)*m.RowPitch+size_t(x*w/32)*4;
             f.fingerprint.insert(f.fingerprint.end(),p,p+3);
+        }
+        // Opt-in approximate dedupe: skip the full CPU payload copy for matching samples.
+        if(!dedupePrior||f.fingerprint!=*dedupePrior){
+            if(!recycled.empty()){f.pixels=std::move(recycled.back());recycled.pop_back();}
+            f.pixels.resize(pitch*h);
+            if(m.RowPitch==pitch)std::memcpy(f.pixels.data(),m.pData,pitch*h);
+            else for(UINT y=0;y<h;++y)std::memcpy(f.pixels.data()+y*pitch,mapped+size_t(y)*m.RowPitch,pitch);
         }
         f.copyMs=ms(Clock::now()-copyStart);
         if(superseded)*superseded+=static_cast<unsigned>(selected);
@@ -470,7 +501,7 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
 struct Options {
     bool list=false,test=false,warp=false,automatic=false,fullscreen=false,sameMonitor=false;
     int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720;
-    bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false;
+    bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
     int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent;
@@ -491,6 +522,8 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--hud")o.hud=true;
         else if(a==L"--fast-legacy"){o.fastLegacy=true;o.legacyPresent=true;}
         else if(a==L"--dedupe")o.dedupe=true;
+        else if(a==L"--legacy-upload")o.legacyUpload=true;
+        else if(a==L"--fabric-benchmark")o.fabricBenchmark=true;
         else if(a==L"--hud-scale")o.hudScale=integer();
         else if(a==L"--hud-opacity")o.hudOpacity=integer();
         else if(a==L"--hud-corner")o.hudCorner=integer();
@@ -512,7 +545,7 @@ static Options parse(int argc,wchar_t** argv) {
     require(o.base>=10&&o.base<=60&&o.duration>=0&&o.source>=-1&&o.fg>=-1,"Invalid option range.");
     require(o.quality>=0&&o.quality<=2&&o.benchWidth>=64&&o.benchWidth<=4096&&o.benchHeight>=64&&o.benchHeight<=4096,"Invalid quality or benchmark dimensions.");
     require(o.transferHeight==-1||o.transferHeight==0||o.transferHeight==540||o.transferHeight==720||o.transferHeight==1080,"Invalid transfer height.");
-    require(!o.warp||o.test||o.benchmark||o.scaleTest,"WARP is diagnostic only.");
+    require(!o.warp||o.test||o.benchmark||o.scaleTest||o.fabricBenchmark,"WARP is diagnostic only.");
     require(o.title.empty()||!o.automatic,"Choose --window or --auto, not both.");
     return o;
 }
@@ -593,7 +626,7 @@ class CaptureProducer {
     std::mutex mutex;
     std::deque<Captured> ready;
     std::exception_ptr failure;
-    std::atomic_uint skipped{0},dupes{0},arrivals{0},uniqueReady{0},ringFull{0},ringSuperseded{0};
+    std::atomic_uint skipped{0},dupes{0},arrivals{0},uniqueReady{0},ringFull{0},ringSuperseded{0},pendingLimit{3};
     std::atomic_bool finished{false};
     std::jthread thread;
     void run(std::stop_token stop){
@@ -610,22 +643,29 @@ class CaptureProducer {
             auto next=Clock::now()-1s;
             auto interval=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/cap));
             std::vector<uint8_t> prior;
+            unsigned high=0,low=0;double ageEma=0;
+            auto resetPressure=[&](){high=low=0;ageEma=0;pendingLimit=3;};
             while(!stop.stop_requested()&&IsWindow(hwnd)){
                 {std::lock_guard lock(mutex);for(auto& b:returned)ring->recycle(std::move(b));returned.clear();}
                 int requested=requestedHeight.load();
                 if(requested!=limit){
                     limit=requested;ring.reset();ring=std::make_unique<ReadbackRing>(source,UINT(size.Width),UINT(size.Height),limit);
                     {std::lock_guard lock(mutex);skipped+=static_cast<unsigned>(ready.size());ready.clear();}
-                    prior.clear();next=Clock::now();
+                    prior.clear();resetPressure();next=Clock::now();
                 }
                 unsigned stale=0;
                 bool delivered=false;
-                if(auto p=ring->poll(true,&stale)){
+                if(auto p=ring->poll(true,&stale,dedupe?&prior:nullptr)){
                     delivered=true;
                     skipped+=stale;ringSuperseded+=stale;
+                    ageEma=ageEma==0?p->readbackMs:0.8*ageEma+0.2*p->readbackMs;
+                    high=ageEma>2.0*ms(interval)?high+1:0;
+                    low=ageEma<0.75*ms(interval)?low+1:0;
+                    if(high>=4){pendingLimit=2;ring->set_pending_limit(2);high=0;}
+                    if(low>=20){pendingLimit=3;ring->set_pending_limit(3);low=0;}
                     bool same=!prior.empty()&&difference(prior,p->fingerprint)==0;
                     if(same)++dupes;
-                    if(same&&dedupe){ring->recycle(std::move(p->pixels));}
+                    if(same&&dedupe){if(!p->pixels.empty())ring->recycle(std::move(p->pixels));}
                     else{
                         prior=p->fingerprint;++uniqueReady;
                         std::lock_guard lock(mutex);
@@ -645,7 +685,7 @@ class CaptureProducer {
                         ring=std::make_unique<ReadbackRing>(source,UINT(size.Width),UINT(size.Height),limit);
                         pool.Recreate(winrt_device(source),DirectXPixelFormat::B8G8R8A8UIntNormalized,3,size);
                         {std::lock_guard lock(mutex);skipped+=static_cast<unsigned>(ready.size());ready.clear();}
-                        prior.clear();next=now;continue;
+                        prior.clear();resetPressure();next=now;continue;
                     }
                     if(now+1ms>=next){
                         auto surface=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
@@ -675,6 +715,7 @@ public:
     unsigned get_duplicates(){return dupes.exchange(0);}
     unsigned get_arrivals(){return arrivals.exchange(0);}
     unsigned get_ready(){return uniqueReady.exchange(0);}
+    unsigned get_pending_limit()const{return pendingLimit.load();}
     unsigned get_ring_full(){return ringFull.exchange(0);}
     unsigned get_ring_superseded(){return ringSuperseded.exchange(0);}
     bool done()const{return finished.load();}
@@ -719,7 +760,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     int chosenHeight=opt.transferHeight<0?720:opt.transferHeight;
     auto dimensions=transfer_size(UINT(size.Width),UINT(size.Height),chosenHeight);
     UINT w=dimensions.first,h=dimensions.second;
-    auto p=std::make_unique<Pipeline>(source,fg,w,h,false);
+    auto p=std::make_unique<Pipeline>(source,fg,w,h,false,!opt.legacyUpload);
+    std::cout<<"FABRIC upload="<<(p->dynamicUpload?"write-discard":"update-subresource")<<std::endl;
     p->quality=static_cast<UINT>(opt.quality);p->block=opt.quality==0?32u:16u;
     HWND dest=preview(opt,a,src,UINT(size.Width),UINT(size.Height));
     Hud hud(opt.hud,opt.hudScale,opt.hudOpacity,opt.hudCorner,srcAdapter.desc.Description,a.desc.Description,pci_link(srcAdapter.desc,false),pci_link(a.desc,false));
@@ -793,10 +835,10 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             if(frame->w!=w||frame->h!=h){
                 w=frame->w;h=frame->h;
                 fg.ctx->ClearState();p.reset();
-                p=std::make_unique<Pipeline>(source,fg,w,h,false);p->quality=static_cast<UINT>(opt.quality);p->block=opt.quality==0?32u:16u;
+                p=std::make_unique<Pipeline>(source,fg,w,h,false,!opt.legacyUpload);p->quality=static_cast<UINT>(opt.quality);p->block=opt.quality==0?32u:16u;
                 check_hresult(swap->ResizeBuffers(0,w,h,DXGI_FORMAT_UNKNOWN,0));
                 first=true;next=0;prior.clear();cadence=ms(interval);
-                std::cout<<"RESIZE "<<w<<"x"<<h<<std::endl;
+                std::cout<<"RESIZE "<<w<<"x"<<h<<" FABRIC upload="<<(p->dynamicUpload?"write-discard":"update-subresource")<<std::endl;
             }
             auto began=Clock::now();readbackMs+=frame->readbackMs;copyMs+=frame->copyMs;queueMs+=std::max(0.0,ms(began-frame->at)-frame->readbackMs-frame->copyMs);
             p->upload_cpu(frame->pixels.data(),next);uploadMs+=ms(Clock::now()-began);transfer+=ms(Clock::now()-frame->at);producer.recycle(std::move(frame->pixels));
@@ -840,7 +882,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
               <<","<<pair/std::max(1u,captured)<<","<<bytes/seconds/1000000.0<<","<<(gpuCount?gpuMs/gpuCount:-1.0)
               <<","<<ss.util<<","<<ss.temp<<","<<fs.util<<","<<fs.temp<<","<<(sb>=0?sb*100:-1)<<","<<(fb>=0?fb*100:-1)<<","<<readbackMs/std::max(1u,captured)<<","<<copyMs/std::max(1u,captured)<<","<<uploadMs/std::max(1u,captured)<<","<<presentMs/std::max(1u,attempts)<<","<<queueMs/std::max(1u,captured)<<","<<presentDrops<<","<<w<<","<<h<<","<<producer.get_arrivals()/seconds<<","<<producer.get_ready()/seconds<<std::endl;
             auto full=producer.get_ring_full(),stale=producer.get_ring_superseded();
-            if(full||stale)std::cout<<"CAPTURE STATUS stagingFullDrops="<<full<<" supersededReadbacks="<<stale<<std::endl;
+            if(full||stale||producer.get_pending_limit()<3)std::cout<<"CAPTURE STATUS stagingFullDrops="<<full<<" supersededReadbacks="<<stale<<" pendingLimit="<<producer.get_pending_limit()<<std::endl;
             if(captured&&generated==0)std::cout<<"FG STATUS zero accepted midpoint presents: captured="<<captured<<" attempted="<<fgAttempts<<" presentRejected="<<fgPresentDrops<<" warmup="<<warmupFrames<<" paused="<<pausedFrames<<" sceneCuts="<<cuts<<" late="<<lateFrames<<std::endl;
             else if(lateFrames&&fgAttempts)std::cout<<"FG STATUS late source frames="<<lateFrames<<" midpoint attempts="<<fgAttempts<<" accepted="<<generated<<" rejected="<<fgPresentDrops<<std::endl;
             fgAttempts=fgPresentDrops=lateFrames=warmupFrames=pausedFrames=0;
@@ -887,6 +929,73 @@ static double benchmark_score(Gpu const& s,Gpu const& f,Options const& o){
     std::cout<<"BENCH "<<w<<","<<h<<","<<upload/n<<","<<compute/n<<","<<(double(w)*h*4)/std::max(0.001,upload/n)/1000.0<<std::endl;
     return (upload+compute)/n;
 }
+// Probe opening a legacy shared resource only. Cross-adapter use needs verified
+// synchronization and actual content transfer; never select a live route from this probe.
+static void fabric_shared_probe(Gpu const& s,Gpu const& f){
+    D3D11_TEXTURE2D_DESC d{};d.Width=64;d.Height=64;d.MipLevels=1;d.ArraySize=1;
+    d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;d.SampleDesc.Count=1;d.Usage=D3D11_USAGE_DEFAULT;
+    d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;d.MiscFlags=D3D11_RESOURCE_MISC_SHARED;
+    com_ptr<ID3D11Texture2D> src,dst;HANDLE handle=nullptr;
+    HRESULT hr=s.dev->CreateTexture2D(&d,nullptr,src.put());
+    if(SUCCEEDED(hr)){
+        auto resource=src.try_as<IDXGIResource>();
+        hr=resource?resource->GetSharedHandle(&handle):E_NOINTERFACE;
+        if(SUCCEEDED(hr))hr=f.dev->OpenSharedResource(handle,__uuidof(ID3D11Texture2D),dst.put_void());
+    }
+    std::cout<<"FABRIC shared-open probe "<<(SUCCEEDED(hr)&&dst?"opened (not validated for transfer)":"unavailable")<<" HRESULT=0x"<<std::hex<<static_cast<unsigned>(hr)<<std::dec<<"; CPU route retained\n";
+}
+static int fabric_benchmark(Gpu const& s,Gpu const& f,Options const& o){
+    UINT w=static_cast<UINT>(o.benchWidth),h=static_cast<UINT>(o.benchHeight);
+    fabric_shared_probe(s,f);
+    auto src=texture(s,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,0);
+    auto read=texture(f,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
+    std::vector<uint8_t> pixels(size_t(w)*h*4);
+    constexpr int warmups=2,n=12;
+    for(bool prefer:{false,true}){
+        Pipeline p(s,f,w,h,false,prefer);
+        ReadbackRing ring(s,w,h);
+        double readback=0,cpu=0,upload=0,endToEnd=0;
+        for(int i=0;i<warmups+n;++i){
+            // Distinct contents on every iteration and alternating input slots.
+            for(size_t k=0;k<pixels.size();k+=4){
+                pixels[k]=static_cast<uint8_t>(17+i);pixels[k+1]=101;pixels[k+2]=231;pixels[k+3]=255;
+            }
+            s.ctx->UpdateSubresource(src.get(),0,nullptr,pixels.data(),w*4,0);
+            auto start=Clock::now();require(ring.enqueue(src.get(),start),"Fabric enqueue failed.");
+            auto deadline=start+10s;std::optional<Captured> packet;
+            while(!(packet=ring.poll())&&Clock::now()<deadline)std::this_thread::sleep_for(1ms);
+            require(packet&&packet->pixels==pixels,"Fabric source payload mismatch.");
+            auto before=Clock::now();int slot=i%2;p.upload_cpu(packet->pixels.data(),slot);
+            double uploadCall=ms(Clock::now()-before);
+            p.generate(slot,slot,false);f.ctx->CopyResource(read.get(),p.result.get());
+            D3D11_MAPPED_SUBRESOURCE map{};check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&map));
+            double total=ms(Clock::now()-start);
+            bool equal=true;
+            for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x){
+                auto v=static_cast<const uint8_t*>(map.pData)+size_t(y)*map.RowPitch+x*4;
+                if(v[0]!=231||v[1]!=101||v[2]!=17+i||v[3]!=255)equal=false;
+            }
+            f.ctx->Unmap(read.get(),0);require(equal,"Fabric destination color mismatch.");
+            if(i>=warmups){readback+=packet->readbackMs;cpu+=packet->copyMs;upload+=uploadCall;endToEnd+=total;}
+            ring.recycle(std::move(packet->pixels));
+        }
+        std::cout<<std::fixed<<std::setprecision(3)<<"FABRIC BENCH requested="<<(prefer?"write-discard":"update-subresource")
+            <<" actual="<<(p.dynamicUpload?"write-discard":"update-subresource")<<" readback_ms="<<readback/n<<" cpu_copy_ms="<<cpu/n
+            <<" upload_call_ms="<<upload/n<<" verified_roundtrip_ms="<<endToEnd/n<<" payload_MBps="<<(double(w)*h*4)/std::max(0.001,endToEnd/n)/1000.0<<std::endl;
+    }
+    // Exercise source-side copy avoidance and enforce bounded pending admissions.
+    ReadbackRing ring(s,w,h);ring.set_pending_limit(1);
+    require(ring.enqueue(src.get(),Clock::now()),"Fabric limit initial enqueue failed.");
+    require(!ring.enqueue(src.get(),Clock::now()),"Fabric pending limit failed.");
+    auto deadline=Clock::now()+10s;std::optional<Captured> first;
+    while(!(first=ring.poll())&&Clock::now()<deadline)std::this_thread::sleep_for(1ms);
+    require(first&&first->pixels==pixels,"Fabric limit payload mismatch.");
+    require(ring.enqueue(src.get(),Clock::now()),"Fabric limit recovery failed.");
+    deadline=Clock::now()+10s;std::optional<Captured> repeat;
+    while(!(repeat=ring.poll(false,nullptr,&first->fingerprint))&&Clock::now()<deadline)std::this_thread::sleep_for(1ms);
+    require(repeat&&repeat->pixels.empty()&&repeat->fingerprint==first->fingerprint,"Fabric duplicate copy avoidance failed.");
+    std::cout<<"FABRIC validation passed: both upload routes (or reported fallback), bounded admission, duplicate copy avoidance.\n";return 0;
+}
 static int benchmark(Gpu const& s,Gpu const& f,Options const& o){benchmark_score(s,f,o);return 0;}
 static int compare_roles(Gpu const& s,Gpu const& f,Options const& o){
     double scores[2][3]{};
@@ -905,10 +1014,10 @@ int wmain(int argc,wchar_t** argv) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         auto opt=parse(argc,argv);auto all=adapters();
-        if(opt.list||(!opt.test&&!opt.benchmark&&!opt.scaleTest&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
+        if(opt.list||(!opt.test&&!opt.benchmark&&!opt.scaleTest&&!opt.fabricBenchmark&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
         if(opt.warp) {
             std::cout<<"WARP synthetic test: no physical hardware validation.\n";
-            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
+            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
         }
         if(opt.source<0)opt.source=unique_vendor(all,0x1002);
         if(opt.fg<0)opt.fg=unique_vendor(all,0x10de);
@@ -918,6 +1027,7 @@ int wmain(int argc,wchar_t** argv) {
         require(!(a.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&!(b.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE),"Software adapter not allowed.");
         std::wcout<<L"Source: "<<a.desc.Description<<L"\nFG: "<<b.desc.Description<<L"\n";
         auto s=make_gpu(a.ptr.get(),false),f=make_gpu(b.ptr.get(),false);
+        if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);
         if(opt.scaleTest)return scale_test(s);
         if(opt.compare)return compare_roles(s,f,opt);
         return opt.test?self_test(s,f,static_cast<UINT>(opt.quality)):opt.benchmark?benchmark(s,f,opt):live(opt,b,a,s,f);

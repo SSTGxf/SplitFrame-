@@ -1,4 +1,4 @@
-# SplitFrame Studio / Mirage v0.4.4 (experimental)
+# SplitFrame Studio / Mirage v0.4.4.1 (experimental)
 
 External dual-GPU frame interpolation without game modifications or injection. v0.2 was tested on RX 5700 XT + GTX 570 with 5 unique captures/s and 10 Present calls/s; the observed 262.6 ms capture-to-upload CPU wall time and 181.6 ms pair time motivated this update. These are not actual scanout FPS or input latency.
 
@@ -57,3 +57,6 @@ Live capture drains the staging ring before submitting another copy, tries the n
 
 ## v0.4.4 — Fermi performance kernel
 Includes v0.4.2 capture recovery. Performance preset now uses a specialized 32-pixel motion estimator with an 8x4 thread group, fixed search radius/stride, and unchanged candidate order and residual policy. All presets skip the redundant zero-motion candidate; interpolation uses power-of-two block indexing and avoids the unused next-frame fetch on confident motion. Added byte-exact specialized/generic output parity on the moving WARP fixture and real-frame BGRA-to-RGBA/alpha validation. Physical GTX 570 speedup is unverified; balanced and quality presets retain the generic estimator. v0.4.3 Fabric redesign is intentionally deferred. Presentation behavior and Studio layout are unchanged.
+
+## v0.4.4.1 — Fabric transfer recovery (deferred v0.4.3 scope)
+Uses reusable dynamic BGRA input textures with WRITE_DISCARD uploads when supported, and falls back to default textures/UpdateSubresource on creation failure. `--legacy-upload` selects the old live path. Driver renaming may reduce contention, but Map may still stall and no zero-copy claim is made. Opt-in fingerprint dedupe now avoids copying the full mapped readback payload on matching samples. Source staging admission drops from three to two pending copies after sustained readback pressure and recovers after sustained low age; CAPTURE STATUS reports the active limit. `Mirage.exe --fabric-benchmark --source 0 --fg 1 --width 1280 --height 720` (verify adapter indices) compares both upload requests, checks every transferred payload, reports CPU readback/copy/upload and verified round-trip timing, and probes legacy shared resource opening. Shared-open success does not establish cross-adapter data visibility or synchronization; CPU routing remains active. WARP tests cover payload parity, admission and duplicate-copy avoidance. No PCIe link configuration changes, true shared VRAM, direct peer transfers, or physical speedup claims. Studio layout and CSV schema remain unchanged.
