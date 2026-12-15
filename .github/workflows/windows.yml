@@ -59,6 +59,8 @@ jobs:
           $results | Export-Csv -NoTypeInformation fermi-cache-benchmark.csv
       - name: Validate Studio UI and message bridge contract
         run: node studio/test-ui.cjs
+      - name: Test telemetry packaging and retry queue
+        run: dotnet run --project telemetry-tests/TelemetryTests.csproj -c Release
       - name: Test independent display evidence parser
         run: dotnet run --project verification-tests/VerificationTests.csproj -c Release
       - name: Fetch pinned PresentMon console

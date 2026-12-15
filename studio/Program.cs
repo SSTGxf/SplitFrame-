@@ -58,6 +58,7 @@ public sealed class Preferences
     public bool Auto {get;set;}
     public bool MinimizeToTray {get;set;} = true;
     public bool StartWithWindows {get;set;}
+    public bool TelemetryUpload {get;set;}
 }
 internal sealed record Adapter(int Index,string Label,string Identity)
 {
@@ -110,15 +111,56 @@ internal sealed class Studio : Form
     bool diagnostic=false, busy=false, loading=false, closing=false;
     string current="Dashboard",hardware="",lastMetric="No telemetry yet",memoryEvidence="",fermiEvidence="";
     Profile? manualProfile;
+    TelemetrySession? activeTelemetry;
+    bool uploading;
+    string uploadStatus="Automatic uploads disabled";
+    DateTimeOffset nextUpload=DateTimeOffset.MinValue;
+    string TelemetryQueue=>Path.Combine(root,"telemetry-queue");
+    readonly CancellationTokenSource uploadCancel=new();
+    void SetupTelemetry(){
+        // An explicit setup action opens an interactive local shell. GitHub CLI handles
+        // OAuth/browser authorization; Studio never receives or stores a token.
+        try{
+            var info=new ProcessStartInfo("powershell.exe"){UseShellExecute=true};
+            info.ArgumentList.Add("-NoExit");info.ArgumentList.Add("-Command");
+            info.ArgumentList.Add("if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Write-Host 'Install GitHub CLI: winget install --id GitHub.cli -e ; then reopen Studio and run Setup again.'; return }; gh auth status --hostname github.com; if ($LASTEXITCODE -ne 0) { gh auth login --hostname github.com --web }; if ($LASTEXITCODE -ne 0) { return }; gh repo view SSTGxf/SplitFrame-Telemetry --json isPrivate; if ($LASTEXITCODE -ne 0) { gh repo create SSTGxf/SplitFrame-Telemetry --private --add-readme }; Write-Host 'Return to Studio and enable Automatic telemetry.'");
+            Process.Start(info);
+        }catch(Exception){Append("Setup unavailable. Install GitHub CLI and run gh auth login; create SSTGxf/SplitFrame-Telemetry as private with a README.");}
+    }
+    void FinishTelemetry(int? exitCode,string reason){
+        var session=activeTelemetry;activeTelemetry=null;if(session==null)return;
+        try{
+            var saved=session.Finish(TelemetryQueue,exitCode,reason);
+            if(saved!=null){uploadStatus="Session saved locally; pending upload";nextUpload=DateTimeOffset.MinValue;Append(uploadStatus);}
+        }catch(Exception){uploadStatus="Telemetry packaging failed; original CSVs retained in Evidence folder";Append(uploadStatus);}
+        if(!closing)_=TryUpload();
+    }
+    async Task TryUpload(){
+        if(closing||uploading||worker!=null||!prefs.TelemetryUpload||DateTimeOffset.UtcNow<nextUpload)return;
+        uploading=true;nextUpload=DateTimeOffset.UtcNow.AddSeconds(60);
+        try{
+            if(TelemetryUpload.Pending(TelemetryQueue).Length==0){if(uploadStatus=="Automatic uploads disabled")uploadStatus="Ready — finish a session";return;}
+            uploadStatus="Uploading session…";PushWeb(true);
+            uploadStatus=await TelemetryUpload.Send(TelemetryQueue,uploadCancel.Token);
+            Append(uploadStatus);
+        }catch(OperationCanceledException){uploadStatus="Upload interrupted; local evidence retained";}
+        catch(Exception){uploadStatus="Upload pending — check GitHub CLI login and network";Append(uploadStatus);}
+        finally{uploading=false;if(!closing)PushWeb(true);}
+    }
+    void ToggleTelemetry(bool enable){
+        prefs.TelemetryUpload=enable;SavePrefs();
+        uploadStatus=enable?"Ready — pending sessions will upload":"Automatic uploads disabled";
+        nextUpload=DateTimeOffset.MinValue;if(enable)_=TryUpload();
+    }
     DateTimeOffset? lastMetricAt;
     Profile? Selected=>prefs.Selected>=0&&prefs.Selected<prefs.Games.Count?prefs.Games[prefs.Selected]:null;
 
     public Studio(bool startTray)
     {
-        Text="SplitFrame Studio • Mirage v0.4.6.1";
+        Text="SplitFrame Studio • Mirage v0.4.6.2";
         Size=new Size(1180,790); MinimumSize=new Size(900,650); StartPosition=FormStartPosition.CenterScreen;
         BackColor=Bg;ForeColor=TextColor;Font=new Font("Segoe UI",10);
-        Directory.CreateDirectory(root);LoadPrefs();
+        Directory.CreateDirectory(root);LoadPrefs();if(prefs.TelemetryUpload)uploadStatus="Ready — finish a session";
         var sidebar=new Panel{Dock=DockStyle.Left,Width=228,BackColor=Side,Padding=new Padding(16,24,16,16)};
         var brand=Label("◈  SplitFrame\n      S T U D I O",17,Accent);brand.Dock=DockStyle.Top;brand.Height=77;
         var navStack=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,AutoScroll=true};
@@ -138,7 +180,7 @@ internal sealed class Studio : Form
         var menu=new ContextMenuStrip();menu.Items.Add("Open Studio",null,(_,_)=>Restore());menu.Items.Add("Stop Mirage",null,(_,_)=>Stop(true));menu.Items.Add("Exit",null,(_,_)=>Close());
         tray.Icon=SystemIcons.Application;tray.Text="SplitFrame Studio";tray.ContextMenuStrip=menu;tray.DoubleClick+=(_,_)=>Restore();tray.Visible=true;
         Resize+=(_,_)=>{if(WindowState==FormWindowState.Minimized&&prefs.MinimizeToTray)Hide();};
-        FormClosing+=(_,_)=>{closing=true;timer.Stop();Stop(false);SavePrefs();tray.Visible=false;tray.Dispose();};
+        FormClosing+=(_,_)=>{closing=true;timer.Stop();uploadCancel.Cancel();Stop(false);SavePrefs();tray.Visible=false;tray.Dispose();};
         timer.Tick+=(_,_)=>Tick();
         Shown+=async (_,_)=>{ShowPage("Dashboard");await RefreshHardware();RefreshWindows();await InitWeb();timer.Start();if(startTray){WindowState=FormWindowState.Minimized;Hide();}};
     }
@@ -262,6 +304,7 @@ internal sealed class Studio : Form
             lastSessionGame=manualProfile?.Name,lastSessionQuality=manualProfile?.Quality,lastSampleAt=lastMetricAt?.ToLocalTime().ToString("HH:mm:ss"),
             telemetryFrozen=metrics.Length>0&&(worker==null||diagnostic),
             auto=prefs.Auto,startup=prefs.StartWithWindows,minimize=prefs.MinimizeToTray,
+            telemetryUpload=prefs.TelemetryUpload,uploadStatus,uploading,
             sourceIndex=Index(si),fgIndex=Index(fi),activeSourceIndex,activeFgIndex
         }};
         try{web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(payload,jsonOptions));}catch(InvalidOperationException){}catch(System.Runtime.InteropServices.COMException){}
@@ -320,6 +363,8 @@ internal sealed class Studio : Form
                 }catch(Exception e){WebToast("Evidence folder unavailable: "+e.Message);}
                 break;
             case "verifyDisplay":await VerifyDisplay();break;
+            case "telemetrySetup":SetupTelemetry();break;
+            case "telemetryRetry":nextUpload=DateTimeOffset.MinValue;await TryUpload();break;
             case "folder":Process.Start(new ProcessStartInfo(root){UseShellExecute=true});break;
             case "swap":{
                 var p=Selected;if(p==null)break;
@@ -331,6 +376,7 @@ internal sealed class Studio : Form
                 bool on=v=="true";int.TryParse(v,out int n);
                 switch(key){
                     case "auto":prefs.Auto=on;break;
+                    case "telemetryUpload":ToggleTelemetry(on);break;
                     case "minimize":prefs.MinimizeToTray=on;break;
                     case "startup":
                         using(var reg=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run")){
@@ -482,6 +528,11 @@ internal sealed class Studio : Form
                 prefs.StartWithWindows=startup.Checked;SavePrefs();
             }catch(Exception e){Append(e.Message);}
         };
+        var telemetry=Check("Automatically upload completed session evidence to private GitHub repository",prefs.TelemetryUpload);
+        telemetry.CheckedChanged+=(_,_)=>ToggleTelemetry(telemetry.Checked);
+        var setup=Button("Set up GitHub",false);setup.Click+=(_,_)=>SetupTelemetry();
+        var retry=Button("Retry pending",false);retry.Click+=async (_,_)=>{nextUpload=DateTimeOffset.MinValue;await TryUpload();};
+        Add(page,Card("SESSION TELEMETRY",telemetry,Label("Opt-in: numeric evidence, selected engine diagnostics and game executable name. No screenshots or full file paths. Local backup retained.",9,Muted),Row(setup,retry)));
         var open=Button("Open settings folder",false);open.Click+=(_,_)=>Process.Start(new ProcessStartInfo(root){UseShellExecute=true});
         Add(page,Card("AUTOMATION",automatic,minimize,startup,Label("F12 stops the engine preview. Stopping manually suppresses auto-restart until the target game exits. Exit Studio to stop its engine.",9,Muted),Row(open)));
         Add(page,Card("ABOUT",Label("SplitFrame Studio 0.2 • Mirage / Direct3D 11",13),Label("Portable Windows application. No network or game integration required. Hardware validation pending.",9,Muted)));
@@ -624,6 +675,13 @@ internal sealed class Studio : Form
                 var dir=Path.Combine(root,"verification",Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
                 sessionTrace=Path.Combine(dir,"mirage-present.csv");args.AddRange(new[]{"--present-trace",sessionTrace});
                 Append("Automatic session evidence: "+dir);
+                if(prefs.TelemetryUpload){
+                    activeTelemetry=new TelemetrySession(sessionTrace,new{
+                        game=Path.GetFileName(w.Exe),source=adapters.FirstOrDefault(a=>a.Index==s)?.Label,fg=adapters.FirstOrDefault(a=>a.Index==f)?.Label,
+                        p.Quality,p.Mult,p.OutputHeight,p.Enhance,p.Cap,p.TransferHeight,p.Fullscreen,p.Overlay,p.Vsync,p.ExperimentalPresent,p.FastLegacy,p.Dedupe,
+                        p.DynamicUpload,p.BlockingPresent,p.SerialDelivery,p.FermiNative,p.FermiCache,p.BlendFallback
+                    });
+                }
             }catch(Exception e){Append("Session evidence unavailable: "+e.Message);}
             stopEvent=new EventWaitHandle(false,EventResetMode.ManualReset,eventName);
             args.AddRange(new[]{"--stop-event",eventName});
@@ -649,11 +707,12 @@ internal sealed class Studio : Form
         Process? p=null;
         try{
             p=new Process{StartInfo=info,EnableRaisingEvents=true};
-            p.OutputDataReceived+=(_,e)=>Dispatch(p,e.Data);
-            p.ErrorDataReceived+=(_,e)=>Dispatch(p,e.Data);
+            var session=test?null:activeTelemetry;
+            p.OutputDataReceived+=(_,e)=>{session?.CaptureLine(e.Data);Dispatch(p,e.Data);};
+            p.ErrorDataReceived+=(_,e)=>{session?.CaptureLine(e.Data);Dispatch(p,e.Data);};
             p.Exited+=(_,_)=>{try{p.WaitForExit();}catch(InvalidOperationException){}if(!closing&&IsHandleCreated)try{BeginInvoke(new Action(()=>Ended(p)));}catch(InvalidOperationException){}};
             p.Start();worker=p;diagnostic=test;p.BeginOutputReadLine();p.BeginErrorReadLine();Append(test?"Diagnostic started.":"Mirage starting.");
-        }catch(Exception e){p?.Dispose();worker=null;Append("Engine start failed: "+e.Message);}
+        }catch(Exception e){p?.Dispose();worker=null;if(!test)FinishTelemetry(null,"start-failed");Append("Engine start failed: "+e.Message);}
         RefreshStatus();
     }
     void Dispatch(Process p,string? line)
@@ -697,7 +756,7 @@ internal sealed class Studio : Form
         verificationCancel?.Cancel();
         int code=p.ExitCode;bool wasDiag=diagnostic;int pid=targetPid;
         worker=null;targetPid=0;diagnostic=false;p.Dispose();stopEvent?.Dispose();stopEvent=null;
-        if(!wasDiag&&pid!=0)suppressedPid=pid;
+        if(!wasDiag){if(pid!=0)suppressedPid=pid;FinishTelemetry(code,"engine-exited");}
         Append((wasDiag?"Diagnostic":"Mirage")+" exited with code "+code+".");
         RefreshStatus();
     }
@@ -706,8 +765,10 @@ internal sealed class Studio : Form
         if(worker is not Process p)return;
         verificationCancel?.Cancel();
         if(suppress&&targetPid!=0)suppressedPid=targetPid;
+        bool wasDiag=diagnostic;int? code=null;string reason="stopped";
         worker=null;targetPid=0;diagnostic=false;
-        try{if(!p.HasExited){if(stopEvent!=null)stopEvent.Set();else p.CloseMainWindow();if(!p.WaitForExit(1500)){p.Kill(true);p.WaitForExit(1500);}}}catch(Exception e){Append("Stop: "+e.Message);}
+        try{if(!p.HasExited){if(stopEvent!=null)stopEvent.Set();else p.CloseMainWindow();if(!p.WaitForExit(1500)){reason="forced-stop";p.Kill(true);p.WaitForExit(1500);}}if(p.HasExited){p.WaitForExit();code=p.ExitCode;}}catch(Exception e){reason="stop-error";Append("Stop: "+e.Message);}
+        if(!wasDiag)FinishTelemetry(code,reason);
         p.Dispose();stopEvent?.Dispose();stopEvent=null;Append("Mirage stopped.");RefreshStatus();
     }
     void Tick()
@@ -716,6 +777,7 @@ internal sealed class Studio : Form
         RefreshWindows();PushWeb();
         if(suppressedPid!=0&&!windows.Any(w=>w.Pid==suppressedPid))suppressedPid=0;
         if(worker!=null&&!diagnostic&&targetPid!=0&&!windows.Any(w=>w.Pid==targetPid)){Stop(false);return;}
+        if(worker==null&&!busy)_=TryUpload();
         if(worker!=null||busy||!prefs.Auto)return;
         foreach(var p in prefs.Games.Where(x=>x.Auto)){
             var w=windows.FirstOrDefault(x=>x.Pid!=suppressedPid&&string.Equals(x.Exe,p.Exe,StringComparison.OrdinalIgnoreCase));
