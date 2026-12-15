@@ -42,6 +42,7 @@ static bool acquire_pair(IDXGIKeyedMutex* mutex,UINT64 key,DWORD timeout=0){
 // A private output image is reusable only after its own event has completed.
 struct DeliveryOutputBuffer{
     com_ptr<ID3D11Texture2D> image;
+    com_ptr<ID3D11UnorderedAccessView> write;
     com_ptr<ID3D11Query> fence;
     UINT w=0,h=0,planes=2;
     bool pending=false;
@@ -52,7 +53,10 @@ struct DeliveryOutputBuffer{
     }
     void prepare(Gpu const& g,UINT width,UINT height,UINT count=2){
         require(!pending,"Attempt to reuse a pending output texture.");
-        if(!image||width!=w||height!=h||planes!=count){image=texture(g,width,height*count,DXGI_FORMAT_R8G8B8A8_UNORM,0);w=width;h=height;planes=count;}
+        if(!image||width!=w||height!=h||planes!=count){
+            write=nullptr;image=texture(g,width,height*count,DXGI_FORMAT_R8G8B8A8_UNORM,count==1?D3D11_BIND_UNORDERED_ACCESS:0);
+            if(count==1)write=uav(g,image.get());w=width;h=height;planes=count;
+        }
     }
     bool poll(Gpu const& g){
         if(!pending)return true;
@@ -132,7 +136,7 @@ class FrameDelivery {
         if(!visible){native_clear();return;}
         NativeImage* selected=nullptr;
         for(auto& i:nativeImages)if(i.state==2&&(!selected||i.source<selected->source||(i.source==selected->source&&native_order(i.phase)<native_order(selected->phase))))selected=&i;
-        if(!selected)return;
+        if(!selected){nextSlot={};return;}
         auto& i=*selected;bool real=i.phase==0;
         if(i.epoch!=epoch.load()){if(real)++stats.abandoned;else ++stats.stale;native_retire(i);return;}
         bool newer=false;for(auto const& q:nativeImages)if(q.state==2&&q.source>i.source)newer=true;
@@ -149,7 +153,13 @@ class FrameDelivery {
             ++stats.stale;++stats.deadlineMisses;if(realDue)++stats.realDueMisses;
             native_retire(i);return;
         }
-        if(now<due||!i.buffer.poll(fg))return;
+        if(now<due)return;
+        if(!i.buffer.poll(fg)){
+            // An unsignaled production/retry fence must never cause a blocking copy.
+            // Retire an expired real only if a newer real can replace it.
+            if(real&&newer&&now>=i.deadline){++stats.abandoned;native_retire(i);}
+            return;
+        }
         bool ready=!capacity||WaitForSingleObject(capacity,0)==WAIT_OBJECT_0;
         if(!ready&&now<i.deadline)return;
         if(!ready&&!real){++stats.capacitySkips;native_retire(i);return;}
@@ -160,7 +170,7 @@ class FrameDelivery {
         {com_ptr<ID3D11Texture2D> back;check_hresult(swap->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()));fg.ctx->CopyResource(back.get(),i.buffer.image.get());}
         // The event tracks the texture copy, not the entire packet or a subsequent Present.
         // Real retries re-copy the image and keep it queued until accepted/abandoned.
-        i.buffer.submit(fg);fg.ctx->Flush();
+        i.buffer.submit(fg);
         stats.copyMs+=ms(Clock::now()-copyStart);
         auto before=Clock::now();auto qb=qpc();++stats.attempts;
         presentStarted=monotonic_us();
@@ -182,7 +192,8 @@ class FrameDelivery {
             // guard above still prevents back-to-back presents after a stall.
             native_retire(i);
         }else{
-            ++stats.rejected;
+            // A rejected Present need not submit queued copy/retirement work.
+            fg.ctx->Flush();++stats.rejected;
             if(real){++stats.realRejected;if(++i.retries<3&&now<i.deadline){++stats.retries;i.due=Clock::now()+2ms;}else{++stats.abandoned;native_retire(i);}}
             else {++stats.failedPhases;native_retire(i);}
         }
@@ -459,6 +470,10 @@ public:
         return s.locked;
     }
     void cancel(int i){if(native){for(int index:reservation)if(index>=0)nativeImages[index].state=0;reservation.fill(-1);return;}auto& s=slots[i];if(s.locked){check_hresult(s.shared.writer->ReleaseSync(0));s.locked=false;}s.state.store(0,std::memory_order_release);}
+    DeliveryOutputBuffer* direct_target(UINT plane){
+        if(!native||plane>=atlasPlanes||reservation[plane]<0)return nullptr;
+        return &nativeImages[reservation[plane]].buffer;
+    }
     void copy_image(int i,ID3D11Texture2D* image,UINT plane){
         if(native){require(plane<atlasPlanes&&reservation[plane]>=0,"Invalid native reservation.");fg.ctx->CopyResource(nativeImages[reservation[plane]].buffer.image.get(),image);return;}
         auto& s=slots[i];require(s.locked&&plane<s.shared.planes,"Output slot or plane invalid.");
@@ -486,9 +501,10 @@ public:
                 img.capture=capture;img.published=now;img.step=step;
                 img.due=real?tail:anchor+us(step*plane);
                 img.deadline=real?tail+slack:tail;
-                img.state=2;
+                // Fence the production write before handing the image to Present.
+                img.buffer.submit(fg);img.state=2;
             }
-            reservation.fill(-1);if(!swap||anchor>now+1ms||capacity)fg.ctx->Flush();++stats.pairs;stats.ageMs+=ms(now-capture);return;
+            reservation.fill(-1);fg.ctx->Flush();++stats.pairs;stats.ageMs+=ms(now-capture);return;
         }
         auto& s=slots[i];s.source=source;s.midpoint=midpoint;s.second=second;s.repeat=repeat;s.marker=marker;s.halfUs=half;s.capture=capture;s.published=Clock::now();s.epoch=epoch.load();
         fg.ctx->Flush();check_hresult(s.shared.writer->ReleaseSync(1));s.locked=false;s.state.store(2,std::memory_order_release);

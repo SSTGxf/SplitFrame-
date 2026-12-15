@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(SplitFrame VERSION 0.5.2 LANGUAGES CXX)
+project(SplitFrame VERSION 0.5.3 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Mirage requires Windows and MSVC with a recent Windows SDK.")
 endif()

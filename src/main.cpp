@@ -33,6 +33,7 @@
 #include <devpropdef.h>
 #include <sstream>
 #include <mutex>
+#include <map>
 #include <optional>
 #include <exception>
 #include <stop_token>
@@ -157,11 +158,19 @@ static com_ptr<ID3D11UnorderedAccessView> uav(Gpu const& g,ID3D11Texture2D* t) {
     com_ptr<ID3D11UnorderedAccessView> v; check_hresult(g.dev->CreateUnorderedAccessView(t,nullptr,v.put())); return v;
 }
 static com_ptr<ID3D11ComputeShader> shader(Gpu const& g,const char* entry) {
-    com_ptr<ID3DBlob> code,errors;
-    HRESULT hr=D3DCompile(kShaders,sizeof(kShaders)-1,"mirage.hlsl",nullptr,nullptr,entry,"cs_5_0",
-      D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());
-    if(FAILED(hr)&&errors)std::cerr<<static_cast<const char*>(errors->GetBufferPointer())<<"\n";
-    check_hresult(hr); com_ptr<ID3D11ComputeShader> cs;
+    // Bytecode is device independent. Reuse it across capture-size changes and adapters.
+    static std::mutex mutex;static std::map<std::string,com_ptr<ID3DBlob>> cache;
+    com_ptr<ID3DBlob> code;
+    {std::lock_guard lock(mutex);auto found=cache.find(entry);
+        if(found!=cache.end())code=found->second;
+        else{com_ptr<ID3DBlob> errors;
+            HRESULT hr=D3DCompile(kShaders,sizeof(kShaders)-1,"mirage.hlsl",nullptr,nullptr,entry,"cs_5_0",
+                D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());
+            if(FAILED(hr)&&errors)std::cerr<<static_cast<const char*>(errors->GetBufferPointer())<<"\n";
+            check_hresult(hr);cache.emplace(entry,code);
+        }
+    }
+    com_ptr<ID3D11ComputeShader> cs;
     check_hresult(g.dev->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,cs.put()));
     return cs;
 }
@@ -283,7 +292,7 @@ struct Pipeline {
         motionView=srv(f,motion.get()); motionWrite=uav(f,motion.get());
         result=texture(f,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_UNORDERED_ACCESS|D3D11_BIND_SHADER_RESOURCE);
         resultWrite=uav(f,result.get());
-        estimate=shader(f,"Estimate");estimateFast=shader(f,"EstimateFast");interpolate=shader(f,"Interpolate");
+        interpolate=shader(f,"Interpolate");
         D3D11_BUFFER_DESC d{}; d.ByteWidth=32; d.Usage=D3D11_USAGE_DEFAULT; d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         check_hresult(f.dev->CreateBuffer(&d,nullptr,constants.put()));
     }
@@ -324,7 +333,7 @@ struct Pipeline {
         fg.ctx->CSSetUnorderedAccessViews(0,2,u,nullptr);
         fg.ctx->CSSetShader(nullptr,nullptr,0);
     }
-    void generate(int prev,int next,bool midpoint,UINT marker=0,UINT phase=0,bool reuseMotion=false,int history=-1) {
+    void generate(int prev,int next,bool midpoint,UINT marker=0,UINT phase=0,bool reuseMotion=false,int history=-1,ID3D11UnorderedAccessView* target=nullptr) {
         require(phase<=2&&(!reuseMotion||midpoint),"Invalid temporal phase.");
         UINT flags=(blendFallback?1u:0u)|(refine?2u:0u)|(occlusion?4u:0u)|(occlusion&&history>=0?8u:0u);
         UINT config[8]{w,h,midpoint?1u:0u,quality,block,marker,flags,phase};
@@ -339,14 +348,16 @@ struct Pipeline {
                 if(!estimateCache)estimateCache=shader(fg,"EstimateCache");
                 fg.ctx->CSSetShader(estimateCache.get(),nullptr,0);fg.ctx->Dispatch((w+31)/32,(h+31)/32,1);
             }else{
-                fg.ctx->CSSetShader(fast?estimateFast.get():estimate.get(),nullptr,0);
+                auto& kernel=fast?estimateFast:estimate;
+                if(!kernel)kernel=shader(fg,fast?"EstimateFast":"Estimate");
+                fg.ctx->CSSetShader(kernel.get(),nullptr,0);
                 const UINT groupY=fast?4u:8u;
                 fg.ctx->Dispatch(((w+block-1)/block+7)/8,((h+block-1)/block+groupY-1)/groupY,1);
             }clear();
         }
         if(midpoint)in[2]=motionView.get();
         if(midpoint&&occlusion&&history>=0){auto historyView=input[history].get();fg.ctx->CSSetShaderResources(5,1,&historyView);}
-        ID3D11UnorderedAccessView* o=resultWrite.get();
+        ID3D11UnorderedAccessView* o=target?target:resultWrite.get();
         fg.ctx->CSSetShaderResources(0,3,in); fg.ctx->CSSetUnorderedAccessViews(1,1,&o,nullptr);
         fg.ctx->CSSetShader(interpolate.get(),nullptr,0);
         fg.ctx->Dispatch((w+15)/16,(h+7)/8,1); clear();
@@ -460,10 +471,10 @@ public:
         Captured f;f.w=w;f.h=h;f.at=s.at;f.sourceAt=s.sourceAt;f.readbackMs=ms(Clock::now()-s.at);f.submitMs=s.submitMs;auto copyStart=Clock::now();
         size_t pitch=size_t(w)*4;
         auto mapped=static_cast<const uint8_t*>(m.pData);
-        f.fingerprint.reserve(32*18*3);
+        f.fingerprint.resize(32*18*3);
         for(UINT y=0;y<18;++y)for(UINT x=0;x<32;++x){
             auto p=mapped+size_t(y*h/18)*m.RowPitch+size_t(x*w/32)*4;
-            f.fingerprint.insert(f.fingerprint.end(),p,p+3);
+            std::memcpy(f.fingerprint.data()+(y*32+x)*3,p,3);
         }
         // Opt-in approximate dedupe: skip the full CPU payload copy for matching samples.
         if(!dedupePrior||f.fingerprint!=*dedupePrior){
@@ -597,8 +608,10 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
         f.ctx->Unmap(read.get(),0);require(enhancedTotal&&double(enhancedCorrect)/double(enhancedTotal)>=0.95,"Enhanced motion/history regression.");
         p.refine=false;p.occlusion=false;std::cout<<"Enhanced motion/history synthetic translation passed.\n";
         for(size_t i=0;i<pixels.size();i+=4){pixels[i]=17;pixels[i+1]=101;pixels[i+2]=231;pixels[i+3]=77;}
-        p.upload_cpu(pixels.data(),1);p.generate(1,1,false);
-        f.ctx->CopyResource(read.get(),p.result.get());
+        p.upload_cpu(pixels.data(),1);
+        auto directOutput=texture(f,W,H,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_UNORDERED_ACCESS);
+        auto directWrite=uav(f,directOutput.get());p.generate(1,1,false,0,0,false,-1,directWrite.get());
+        f.ctx->CopyResource(read.get(),directOutput.get());
         check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));
         bool color=true;
         for(UINT y=0;y<H;++y)for(UINT x=0;x<W;++x){
@@ -1338,7 +1351,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto began=Clock::now();readbackMs+=frame->readbackMs;sourceSubmitMs+=frame->submitMs;copyMs+=frame->copyMs;queueMs+=std::max(0.0,ms(began-frame->at)-frame->readbackMs-frame->copyMs);
             p->upload_cpu(frame->pixels.data(),next);uploadMs+=ms(Clock::now()-began);transfer+=ms(Clock::now()-frame->at);
             bytes+=double(w)*h*4;
-            auto elapsed=first?interval:frame->at-last;last=frame->at;lastReal=now;++captured;++sourceId;
+            auto elapsed=first?interval:frame->sourceAt-last;last=frame->sourceAt;lastReal=now;++captured;++sourceId;
             double sourcePeriod=distinct.period;
             if(sourcePeriod>0)cadence=std::clamp(sourcePeriod,ms(interval),200.0);
             else if(!first)cadence=0.8*cadence+0.2*std::clamp(ms(elapsed),ms(interval),200.0);
@@ -1355,7 +1368,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             }
             bool expired=ms(Clock::now()-frame->at)>std::max(100.0,2.0*cadence);
             if(expired)++lateFrames;
-            bool discontinuity=!first&&elapsed>250ms;
+            bool discontinuity=!first&&(elapsed<=Clock::duration::zero()||ms(elapsed)>std::max(100.0,2.5*cadence));
             if(cut||discontinuity||first){distinct={};changedAt=frame->sourceAt;historyCount=0;phaseBudget={};}
             cut=cut||discontinuity;
             bool repeat=!prior.empty()&&prior==frame->fingerprint&&priorPixels==frame->pixels;
@@ -1385,15 +1398,20 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             }
             bool midpointCapacity=eligible&&(delivery||available());
             uint64_t midpointId=0,secondId=0;
+            // Native unscaled phases can write directly to their private output texture.
+            auto direct=[&](UINT plane)->DeliveryOutputBuffer*{
+                return delivery&&w==ow&&h==oh&&!extra?delivery->direct_target(plane):nullptr;
+            };
+            auto firstTarget=eligible?direct(0):nullptr;
             int previous=(next+2)%3,older=historyCount>=2&&!cut?(next+1)%3:-1;
             if(eligible&&midpointCapacity){
                 midpointId=delivery?delivery->allocate_id():presentId+1;
-                ++fgAttempts;auto dispatchStart=Clock::now();gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,mode==3?1u:0u,false,older);
+                ++fgAttempts;auto dispatchStart=Clock::now();gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,mode==3?1u:0u,false,older,firstTarget?firstTarget->write.get():nullptr);
                 gpuTimer.stop();trackCompletion();
                 midpointCpuMs+=ms(Clock::now()-dispatchStart);
                 // Periodic nonblocking evidence, even without diagnostic markers.
                 // Bound readback overhead to one sample per five seconds, one in flight.
-                auto sampleMidpoint=[&](uint64_t id){
+                auto sampleMidpoint=[&](uint64_t id,ID3D11Texture2D* rendered){
                     if(probe.pending||Clock::now()<nextProbeAt||priorPixels.size()!=frame->pixels.size())return;
                     if(!probe.staging||probe.w!=w||probe.h!=h){
                         probe.staging=texture(fg,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
@@ -1402,20 +1420,21 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                     }
                     probe.prev=priorPixels;probe.next=frame->pixels;probe.id=id;probe.pending=true;
                     probe.block=p->block;probe.marked=marker;probe.blend=p->blendFallback;
-                    fg.ctx->CopyResource(probe.staging.get(),p->result.get());
+                    fg.ctx->CopyResource(probe.staging.get(),rendered);
                     fg.ctx->CopyResource(probe.motionStaging.get(),p->motion.get());nextProbeAt=Clock::now()+5s;probeSecond=!probeSecond;
                 };
                 bool sampleLater=mode==3&&probeSecond;
-                if(!sampleLater)sampleMidpoint(midpointId);
+                if(!sampleLater)sampleMidpoint(midpointId,firstTarget?firstTarget->image.get():p->result.get());
                 midpointStart=Clock::now();
                 if(delivery){
-                    delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),0);midpointAccepted=true;
+                    if(!firstTarget)delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),0);midpointAccepted=true;
                     if(mode==3){
                         secondId=delivery->allocate_id();++fgAttempts;auto secondStart=Clock::now();
-                        gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,2,true,older);gpuTimer.stop();trackCompletion();
+                        auto secondTarget=direct(1);
+                        gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,2,true,older,secondTarget?secondTarget->write.get():nullptr);gpuTimer.stop();trackCompletion();
                         midpointCpuMs+=ms(Clock::now()-secondStart);
-                        if(sampleLater)sampleMidpoint(secondId);
-                        delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),1);
+                        if(sampleLater)sampleMidpoint(secondId,secondTarget?secondTarget->image.get():p->result.get());
+                        if(!secondTarget)delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),1);
                     }
                 }
                 else if(present(true)){++generated;midpointAccepted=true;if(!reportedFirstMidpoint){reportedFirstMidpoint=true;std::cout<<"FG: first midpoint accepted (not proof of display)."<<std::endl;}}else ++fgPresentDrops;
@@ -1430,9 +1449,10 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto hold=midpointAccepted?std::max<int64_t>(0,halfUs-spent):0;
             auto budget=static_cast<int64_t>(std::clamp(cadence*1000.0,25000.0,100000.0));
             if(delivery){
-                auto realStart=Clock::now();p->generate(next,next,false,marker?(repeat?3u:1u):0u);
+                auto realTarget=direct(delivery->planes()-1);
+                auto realStart=Clock::now();p->generate(next,next,false,marker?(repeat?3u:1u):0u,0,false,-1,realTarget?realTarget->write.get():nullptr);
                 realCpuMs+=ms(Clock::now()-realStart);++realDispatches;
-                delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),delivery->planes()-1);
+                if(!realTarget)delivery->copy_image(deliverySlot,post.apply(p->result.get(),ow,oh,extra),delivery->planes()-1);
                 auto publishStart=Clock::now();
                 delivery->publish(deliverySlot,sourceId,midpointId,secondId,repeat,marker,halfUs,frame->sourceAt);
                 deliveryPublishMs+=ms(Clock::now()-publishStart);++deliveryPublished;

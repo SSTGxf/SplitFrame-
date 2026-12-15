@@ -177,7 +177,9 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
             return;
         }
     }
-    // Real and conservative low-confidence frames only need one input fetch.
+    // A low-confidence first-third frame should not jump ahead to the next endpoint.
+    // Midpoint and second-third retain the conservative next-endpoint fallback.
+    if(mode==1 && padding.z==1){imageOut[id.xy]=tagged(prevImage.Load(int3(p,0)).rgb,p);return;}
     imageOut[id.xy]=tagged(nextImage.Load(int3(p,0)).rgb,p);
 }
 

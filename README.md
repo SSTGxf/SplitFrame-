@@ -1,4 +1,12 @@
-# SplitFrame Studio / Mirage v0.5.2 (experimental)
+# SplitFrame Studio / Mirage v0.5.3 (experimental)
+
+## v0.5.3 — Native output and synchronization candidate
+
+- Native unscaled output writes directly into per-phase UAV textures; postprocessing and shared delivery retain their existing route.
+- Production fences prevent a queued phase from being copied before rendering completes. Retirement fences remain separate; rejected presents explicitly submit their pending copies.
+- Shader bytecode is reused across pipeline reconstruction; only the selected motion estimator is compiled. Capture fingerprints use fixed-size writes and uploaded source timestamps detect discontinuities.
+- Low-confidence first-third interpolation selects the preceding endpoint instead of jumping forward.
+- Hardware FPS, latency, stability, waste and visual quality remain unverified; WARP is not evidence of Fermi performance.
 
 ## v0.5.2 — Distinct input pacing
 

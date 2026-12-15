@@ -33,9 +33,16 @@ jobs:
         shell: pwsh
         run: |
           python catalyst/catalyst.py --repo splitframe --baseline 479d4137f3dae1b31c1eaae28efe1a1fd84b6036 --candidate "${{ github.sha }}" --config splitframe/.catalyst/warp-verification.json --report regression.json --text
+      - name: Compare v0.5.1 versus current revision (WARP only)
+        if: always()
+        shell: pwsh
+        run: |
+          python catalyst/catalyst.py --repo splitframe --baseline b0e59c1b63293572ae17bdf2b51f8ce3d950f257 --candidate "${{ github.sha }}" --config splitframe/.catalyst/warp-verification.json --report regression-v051.json --text
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: catalyst-mirage-regression
-          path: regression.json
+          path: |
+            regression.json
+            regression-v051.json
           if-no-files-found: warn
