@@ -1,0 +1,39 @@
+name: Catalyst Mirage regression evidence
+on:
+  push:
+    branches: [main]
+    paths:
+      - .catalyst/warp-verification.json
+      - .github/workflows/catalyst-verification.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: splitframe
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SSTGxf/Catalyst
+          ref: 0a1fbf85f37271aadd403dea89e6c30fb8875507
+          path: catalyst
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compare v0.4.4.1 versus current revision (WARP only)
+        shell: pwsh
+        run: |
+          python catalyst/catalyst.py --repo splitframe --baseline 629c4fae1aa4b603c5eab1753be160efb8c1415c --candidate "${{ github.sha }}" --config splitframe/.catalyst/warp-verification.json --report regression.json --text
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: catalyst-mirage-regression
+          path: regression.json
+          if-no-files-found: warn

@@ -36,6 +36,7 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item build/Release/Mirage.exe out/
+          Copy-Item build/Release/MirageTestSource.exe out/
           Copy-Item README.md out/
           Copy-Item PresentMon.exe out/
           Copy-Item third_party/PresentMon-LICENSE.txt out/

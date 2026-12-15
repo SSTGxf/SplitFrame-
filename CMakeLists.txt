@@ -27,3 +27,9 @@ set_tests_properties(mirage_warp_compare PROPERTIES TIMEOUT 90)
 
 add_test(NAME mirage_warp_fabric COMMAND Mirage --fabric-benchmark --warp --width 160 --height 96)
 set_tests_properties(mirage_warp_fabric PROPERTIES TIMEOUT 90)
+
+add_executable(MirageTestSource src/test_source.cpp)
+target_compile_features(MirageTestSource PRIVATE cxx_std_20)
+target_compile_definitions(MirageTestSource PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(MirageTestSource PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(MirageTestSource PRIVATE d3d11 dxgi user32 winmm)
