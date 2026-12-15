@@ -774,16 +774,18 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
 }
 static int scale_test(Gpu const& g){
     constexpr UINT w=1280,h=720;
-    auto src=texture(g,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,0);
     std::vector<uint8_t> pixels(size_t(w)*h*4);
     for(size_t i=0;i<pixels.size();i+=4){pixels[i]=17;pixels[i+1]=101;pixels[i+2]=231;pixels[i+3]=255;}
+    for(UINT bind:{0u,static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE)}){
+    auto src=texture(g,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,bind);
     g.ctx->UpdateSubresource(src.get(),0,nullptr,pixels.data(),w*4,0);
     ReadbackRing ring(g,w,h,540);require(ring.enqueue(src.get(),Clock::now()),"Scale enqueue failed.");
     auto until=Clock::now()+10s;std::optional<Captured> p;
     while(!(p=ring.poll())&&Clock::now()<until)std::this_thread::sleep_for(1ms);
     require(p&&p->w==960&&p->h==540,"Scaled frame dimensions incorrect.");
     for(size_t i=0;i<p->pixels.size();i+=4)require(p->pixels[i]==17&&p->pixels[i+1]==101&&p->pixels[i+2]==231&&p->pixels[i+3]==255,"Scaled BGRA color incorrect.");
-    std::cout<<"GPU downscale 1280x720 -> 960x540 BGRA passed\n";return 0;
+    }
+    std::cout<<"GPU downscale 1280x720 -> 960x540 BGRA passed (direct SRV and copy fallback)\n";return 0;
 }
 static double benchmark_score(Gpu const& s,Gpu const& f,Options const& o){
     UINT w=static_cast<UINT>(o.benchWidth),h=static_cast<UINT>(o.benchHeight);
