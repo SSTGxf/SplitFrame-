@@ -156,6 +156,7 @@ constexpr unsigned budget_test(unsigned fps,unsigned hz,unsigned limit){
 static_assert(budget_test(20,60,3)==60&&budget_test(18,60,2)==36);
 static_assert(budget_test(24,60,3)==60&&budget_test(40,60,2)==60);
 static_assert(budget_test(60,60,3)==60&&budget_test(50,120,3)==120);
+static_assert(budget_test(30,120,4)==120&&budget_test(30,144,4)==120&&budget_test(40,144,4)==144&&budget_test(30,60,4)==60);
 constexpr bool budget_recovery(){
     RefreshBudget b;
     return b.choose(3,50,60,true)==1&&b.choose(3,50,60,false)==3
@@ -188,8 +189,8 @@ constexpr bool native_recovery_test(){
 }
 static_assert(native_recovery_test());
 // Generated phases precede their associated real image; chronological source IDs win.
-constexpr unsigned native_order(unsigned phase){return phase?phase:3;}
-static_assert(native_order(1)<native_order(2)&&native_order(2)<native_order(0));
+constexpr unsigned native_order(unsigned phase){return phase?phase:4;}
+static_assert(native_order(1)<native_order(2)&&native_order(2)<native_order(3)&&native_order(3)<native_order(0));
 
 // Intervals between changed inputs, independent of raw WGC events.
 struct DistinctCadence {
@@ -217,3 +218,59 @@ constexpr int next_transfer(int current,bool down,bool allow360){
     return current<540?540:current<720?720:1080;
 }
 static_assert(next_transfer(540,true,false)==540&&next_transfer(540,true,true)==360&&next_transfer(360,false,true)==540);
+// Temporal phase submitted for each generated plane. Plane order is display order.
+constexpr unsigned phase_code(unsigned multiplier,unsigned plane){
+    if(multiplier==3)return plane==0?1u:2u;
+    if(multiplier==4)return plane==0?3u:plane==1?0u:4u;
+    return 0u;
+}
+static_assert(phase_code(2,0)==0&&phase_code(3,0)==1&&phase_code(3,1)==2);
+static_assert(phase_code(4,0)==3&&phase_code(4,1)==0&&phase_code(4,2)==4);
+constexpr unsigned multiplier_planes(int multiplier){return multiplier==4?4u:multiplier==0||multiplier==3?3u:2u;}
+
+// One-second classification of what currently limits output. Heuristic: it names
+// the first saturated stage, using accepted presents rather than displayed frames.
+enum class Limit{Off,NoFrames,SourceCopy,FgGpu,Late,Refresh,CaptureCap,Multiplier,Pacing};
+struct LoadSample{
+    double arrivals=0,ready=0,distinct=0,readbackMs=0,cadenceMs=0,fgMs=0,presents=0;
+    unsigned cap=60,hz=60,multiplier=2,ringFull=0,generated=0,wasted=0;
+};
+constexpr Limit classify(LoadSample const& s){
+    if(s.arrivals<1||s.distinct<=0)return Limit::NoFrames;
+    double expected=s.arrivals<s.cap?s.arrivals:double(s.cap);
+    if(s.ringFull||s.readbackMs>1.5*s.cadenceMs||s.ready<0.7*expected)return Limit::SourceCopy;
+    if(s.multiplier<2)return Limit::Off;
+    if(s.fgMs>0.8*s.cadenceMs)return Limit::FgGpu;
+    if(s.presents>=0.93*s.hz||s.hz<1.1*s.distinct)return Limit::Refresh;
+    if(s.wasted>1&&s.wasted*4>s.generated+s.wasted)return Limit::Late;
+    if(s.presents>=0.9*s.distinct*s.multiplier)
+        return s.arrivals>1.3*s.cap?Limit::CaptureCap:Limit::Multiplier;
+    return Limit::Pacing;
+}
+constexpr const char* limit_text(Limit l){
+    switch(l){
+        case Limit::Off:return "generation off or paused";
+        case Limit::NoFrames:return "no new game frames (check borderless/visible window)";
+        case Limit::SourceCopy:return "SOURCE COPY: frames wait on the game GPU or its PCIe slot (cap game FPS, check slot)";
+        case Limit::FgGpu:return "FG GPU: generation card is out of time (lower transfer height or enhancement)";
+        case Limit::Late:return "LATE FRAMES: generated in time but missed their display slot";
+        case Limit::Refresh:return "MONITOR: refresh rate is full (only a faster refresh adds frames)";
+        case Limit::CaptureCap:return "CAPTURE CAP: game runs faster than the capture FPS setting";
+        case Limit::Multiplier:return "MULTIPLIER: everything keeps up, a higher multiplier can add frames";
+        case Limit::Pacing:return "PACING: phases skipped to protect real frames";
+    }
+    return "unknown";
+}
+constexpr LoadSample load_case(double fps,double presents,unsigned hz,unsigned mult){
+    LoadSample s;s.arrivals=s.ready=s.distinct=fps;s.cadenceMs=1000/fps;s.readbackMs=8;s.fgMs=5;s.presents=presents;s.hz=hz;s.multiplier=mult;return s;
+}
+constexpr bool limit_test(){
+    if(classify(load_case(30,60,144,2))!=Limit::Multiplier||classify(load_case(30,60,60,4))!=Limit::Refresh)return false;
+    if(classify(load_case(60,60,60,2))!=Limit::Refresh||classify(load_case(30,80,144,4))!=Limit::Pacing)return false;
+    auto s=load_case(30,60,144,2);s.readbackMs=260;if(classify(s)!=Limit::SourceCopy)return false;
+    s=load_case(30,40,144,2);s.fgMs=30;if(classify(s)!=Limit::FgGpu)return false;
+    s=load_case(30,40,144,2);s.generated=10;s.wasted=20;if(classify(s)!=Limit::Late)return false;
+    s=load_case(30,60,144,2);s.cap=30;s.arrivals=60;if(classify(s)!=Limit::CaptureCap)return false;
+    return classify(LoadSample{})==Limit::NoFrames&&classify(load_case(30,30,60,1))==Limit::Off;
+}
+static_assert(limit_test());

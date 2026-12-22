@@ -138,6 +138,13 @@ static int unique_vendor(std::vector<Adapter> const& all,UINT vendor) {
     require(found>=0,"Required vendor not found; specify indices from --list."); return found;
 }
 struct Gpu { com_ptr<ID3D11Device> dev; com_ptr<ID3D11DeviceContext> ctx; };
+// Ask the scheduler to run our short copies ahead of the game's queued work.
+// Relative thread priority only; no process priority class or elevation.
+static void raise_priority(Gpu const& g,const char* role){
+    auto dxgi=g.dev.as<IDXGIDevice>();INT before=0,after=0;
+    dxgi->GetGPUThreadPriority(&before);HRESULT hr=dxgi->SetGPUThreadPriority(7);dxgi->GetGPUThreadPriority(&after);
+    std::cout<<"GPU PRIORITY "<<role<<" before="<<before<<" after="<<after<<" result=0x"<<std::hex<<static_cast<unsigned>(hr)<<std::dec<<std::endl;
+}
 static Gpu make_gpu(IDXGIAdapter* adapter,bool warp) {
     Gpu g; D3D_FEATURE_LEVEL level=D3D_FEATURE_LEVEL_11_0, got{};
     check_hresult(D3D11CreateDevice(adapter,warp?D3D_DRIVER_TYPE_WARP:D3D_DRIVER_TYPE_UNKNOWN,
@@ -346,7 +353,7 @@ struct Pipeline {
         fg.ctx->CSSetShader(nullptr,nullptr,0);
     }
     void generate(int prev,int next,bool midpoint,UINT marker=0,UINT phase=0,bool reuseMotion=false,int history=-1,ID3D11UnorderedAccessView* target=nullptr) {
-        require(phase<=2&&(!reuseMotion||midpoint),"Invalid temporal phase.");
+        require(phase<=4&&(!reuseMotion||midpoint),"Invalid temporal phase.");
         UINT flags=(blendFallback?1u:0u)|(refine?2u:0u)|(occlusion?4u:0u)|(occlusion&&history>=0?8u:0u);
         UINT config[8]{w,h,midpoint?1u:0u,quality,block,marker,flags,phase};
         fg.ctx->UpdateSubresource(constants.get(),0,nullptr,config,0,0);
@@ -591,11 +598,11 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
         bool cacheMatch=true;for(UINT y=0;y<H;++y)if(std::memcmp(fastPixels.data()+size_t(y)*W*4,static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch,W*4)!=0)cacheMatch=false;
         f.ctx->Unmap(read.get(),0);require(cacheMatch,"Fermi tiled estimator parity failed.");p.cacheKernel=false;
         std::cout<<"Fermi cache estimator parity passed.\n";
-        for(UINT phase:{1u,2u}){
+        for(UINT phase:{1u,2u,3u,4u}){
             p.generate(0,1,true,0,phase,true);
             f.ctx->CopyResource(read.get(),p.result.get());
             check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));
-            size_t correct=0,tested=0;int shift=phase==1?3:5;
+            size_t correct=0,tested=0;int shift=phase==1?3:phase==2?5:phase==3?2:6;
             for(UINT y=16;y<H-16;++y)for(UINT x=16;x<W-16;++x){
                 auto v=static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch+x*4;
                 int expected=pattern(int(x)-shift,int(y));
@@ -605,7 +612,7 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
             f.ctx->Unmap(read.get(),0);
             require(tested&&double(correct)/double(tested)>=0.95,"Reused-motion temporal phase regression.");
         }
-        std::cout<<"One-third and two-thirds motion reuse passed (diagnostic only).\n";
+        std::cout<<"Third and quarter phase motion reuse passed (diagnostic only).\n";
         for(UINT y=0;y<H;++y)for(UINT x=0;x<W;++x){
             size_t k=(size_t(y)*W+x)*4;auto v=pattern(int(x)+8,int(y));
             pixels[k]=pixels[k+1]=pixels[k+2]=v;pixels[k+3]=255;
@@ -665,7 +672,8 @@ struct Options {
     int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720,pacing=1,multiplier=2,outputHeight=0,enhance=0;
     bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
     bool captureOnly=false,sameAdapterTest=false;
-    bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false;
+    bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false,showOptions=false;
+    int gpuPriority=1;
     int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent,tracePath;
@@ -702,6 +710,8 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--fermi-native")o.fermiNative=true;
         else if(a==L"--fermi-cache")o.fermiCache=true;
         else if(a==L"--native-test")o.nativeTest=true;
+        else if(a==L"--gpu-priority")o.gpuPriority=integer();
+        else if(a==L"--show-options")o.showOptions=true;
         else if(a==L"--blend-fallback")o.blendFallback=true;
         else if(a==L"--fabric-benchmark")o.fabricBenchmark=true;
         else if(a==L"--hud-scale")o.hudScale=integer();
@@ -727,12 +737,45 @@ static Options parse(int argc,wchar_t** argv) {
     require(o.quality>=0&&o.quality<=2&&o.benchWidth>=64&&o.benchWidth<=4096&&o.benchHeight>=64&&o.benchHeight<=4096,"Invalid quality or benchmark dimensions.");
     require(o.pacing>=0&&o.pacing<=2,"Invalid pacing mode.");
     require(o.transferHeight==-2||o.transferHeight==360||o.transferHeight==-1||o.transferHeight==0||o.transferHeight==540||o.transferHeight==720||o.transferHeight==1080,"Invalid transfer height.");
-    require(o.multiplier>=0&&o.multiplier<=3&&(o.outputHeight==0||o.outputHeight==720||o.outputHeight==1080)&&o.enhance>=0&&o.enhance<=2,"Invalid multiplier or enhancement.");
+    require(o.multiplier>=0&&o.multiplier<=4&&o.gpuPriority>=0&&o.gpuPriority<=1&&(o.outputHeight==0||o.outputHeight==720||o.outputHeight==1080)&&o.enhance>=0&&o.enhance<=2,"Invalid multiplier or enhancement.");
     require(!o.warp||o.test||o.benchmark||o.scaleTest||o.fabricBenchmark||o.outputBufferTest||o.postTest||o.nativeTest,"WARP is diagnostic only.");
     require(!(o.fermiNative&&o.serialDelivery),"Choose Fermi Native or serial compatibility, not both.");
     require(o.title.empty()||!o.automatic,"Choose --window or --auto, not both.");
+    if(o.multiplier==4&&!o.fermiNative&&!o.benchmark){
+        o.multiplier=3;std::cout<<"MODE 4x needs Fermi Native; using 3x."<<std::endl;
+    }
     if(o.fermiNative&&o.multiplier!=1&&!o.fastLegacy)o.vsync=true;
     return o;
+}
+static std::filesystem::path beside_exe(const wchar_t* name){
+    std::wstring path(32768,L'\0');DWORD n=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size()));
+    path.resize(n);return std::filesystem::path(path).parent_path()/name;
+}
+// Test overrides for live sessions: plain-text arguments in mirage-options.txt next
+// to Mirage.exe, appended after Studio's so they win. Lines starting with # are ignored.
+static std::vector<std::wstring> option_file(std::filesystem::path const& path){
+    std::vector<std::wstring> out;std::ifstream file(path);std::string line;bool head=true;
+    while(std::getline(file,line)){
+        if(head&&line.starts_with("\xEF\xBB\xBF"))line.erase(0,3);
+        head=false;
+        auto start=line.find_first_not_of(" \t\r");if(start==std::string::npos||line[start]=='#')continue;
+        std::istringstream words(line);std::string word;
+        while(words>>word)out.emplace_back(word.begin(),word.end());
+    }
+    return out;
+}
+static Options parse_with_file(int argc,wchar_t** argv){
+    std::vector<std::wstring> args(argv,argv+argc);
+    bool live=std::any_of(args.begin(),args.end(),[](auto const& a){return a==L"--hwnd"||a==L"--window"||a==L"--auto";});
+    if(live){
+        auto extra=option_file(beside_exe(L"mirage-options.txt"));
+        if(!extra.empty()){
+            std::wcout<<L"OPTIONS mirage-options.txt:";for(auto const& e:extra)std::wcout<<L" "<<e;std::wcout<<std::endl;
+            args.insert(args.end(),extra.begin(),extra.end());
+        }
+    }
+    std::vector<wchar_t*> raw;for(auto& a:args)raw.push_back(a.data());
+    return parse(static_cast<int>(raw.size()),raw.data());
 }
 struct Search { std::wstring query; std::vector<HWND> matches; };
 static BOOL CALLBACK find_window(HWND w,LPARAM l) {
@@ -1040,6 +1083,9 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     GraphicsCaptureItem item{nullptr};
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
+    std::cout<<"BUILD 0.5.5-test1 (4x, GPU priority, LIMIT readout)"<<std::endl;
+    if(opt.gpuPriority){raise_priority(source,"source");raise_priority(fg,"fg");}
+    else std::cout<<"GPU PRIORITY off"<<std::endl;
     int chosenHeight=opt.transferHeight<0?540:opt.transferHeight;
     if(opt.captureOnly){
         CaptureProducer capture(source,item,src,opt.base,chosenHeight,opt.dedupe);
@@ -1062,7 +1108,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     }
     auto dimensions=transfer_size(UINT(size.Width),UINT(size.Height),chosenHeight);
     UINT w=dimensions.first,h=dimensions.second;
-    UINT atlasPlanes=(opt.multiplier==0||opt.multiplier==3)?3u:2u;
+    UINT atlasPlanes=multiplier_planes(opt.multiplier);
     auto outputDimensions=output_size(w,h,opt.outputHeight,atlasPlanes);
     UINT ow=outputDimensions.first,oh=outputDimensions.second;
     PostProcessor post(fg);AdaptiveWork work;unsigned historyCount=0;
@@ -1080,7 +1126,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         try{delivery=std::make_unique<FrameDelivery>(fg,opt.fermiNative?fg:make_gpu(a.ptr.get(),false),opt,ow,oh);}
         catch(...){std::cout<<"DELIVERY: shared output unavailable; using serial compatibility path."<<std::endl;}
     }
-    if(!delivery){ow=w;oh=h;if(opt.multiplier==3||opt.multiplier==0||opt.outputHeight||opt.enhance)std::cout<<"DELIVERY: serial fallback limited to 2x/Off and unprocessed output."<<std::endl;}
+    if(!delivery){ow=w;oh=h;if(opt.multiplier>=3||opt.multiplier==0||opt.outputHeight||opt.enhance)std::cout<<"DELIVERY: serial fallback limited to 2x/Off and unprocessed output."<<std::endl;}
     std::cout<<"MODE requested="<<opt.multiplier<<" transfer="<<w<<"x"<<h<<" output="<<ow<<"x"<<oh<<" enhancement="<<opt.enhance<<std::endl;
     Gpu const& outputGpu=delivery?delivery->output_gpu():fg;
     auto dxgi=outputGpu.dev.as<IDXGIDevice>();com_ptr<IDXGIAdapter> adapter;
@@ -1169,7 +1215,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     if(!opt.tracePath.empty()){
         auto path=std::filesystem::path(opt.tracePath);path+=L".metrics.csv";
         metricsFile.open(path,std::ios::out|std::ios::trunc);
-        if(metricsFile.is_open())metricsFile<<"elapsed_s,captured_fps,midpoint_present_fps,present_accepted_fps,skipped,probable_duplicates,cuts,capture_to_upload_ms,pair_wall_ms,payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_budget_pct,fg_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,width,height,wgc_arrivals_fps,source_ready_fps,source_submit_ms,backbuffer_copy_call_ms,midpoint_cpu_submit_ms,real_cpu_submit_ms,gpu_timer_samples,gpu_timer_missed,gpu_timer_failed,gpu_timer_disjoint,gpu_timer_pending,completion_pending,staging_full,staging_superseded,real_accepted,midpoint_accepted,real_abandoned,skip_capacity,skip_repeat,blocking_present,delivery_worker,delivery_queue_full,delivery_stale_midpoints,delivery_pair_age_ms,delivery_publish_ms,delivery_gpu_wait_ms,delivery_present_inflight_ms,delivery_slots_busy,delivery_output_pending,delivery_buffer_stalls,delivery_buffer_stall_ms,delivery_capacity_skips,delivery_mid_capacity_waits,accepted_multiplier,requested_multiplier,active_multiplier,output_width,output_height,enhancement_active,refresh_hz,fermi_native,source_timestamp_samples,source_cadence_ms,cpu_superseded,fg_local_mib,fg_nonlocal_mib,fg_local_budget_mib,fg_dedicated_capacity_mib,residency_full,residency_shared,residency_evicted,native_pool_mib,first_generated,second_generated,reader_mutex_misses,reader_mutex_call_ms,writer_mutex_misses,writer_mutex_call_ms,native_max_poll_gap_ms,native_max_fence_age_ms,native_shed_pairs,generated_attempts,native_dispatches_avoided,native_deadline_misses,native_rejected_phases,native_delivery_pct,native_wasted_phases,native_present_interval_p95_ms,distinct_input_fps,exact_repeats_suppressed,distinct_period_ms,age_bypasses,queue_bypasses,pacing_mode,native_present_interval_p99_ms,native_real_age_ms,native_expired_real_due,native_expired_deadline,native_production_ready_ms,native_production_samples,native_fence_watchdog_flushes\n";
+        if(metricsFile.is_open())metricsFile<<"elapsed_s,captured_fps,midpoint_present_fps,present_accepted_fps,skipped,probable_duplicates,cuts,capture_to_upload_ms,pair_wall_ms,payload_MBps,fg_gpu_ms,source_util_pct,source_temp_c,fg_util_pct,fg_temp_c,source_budget_pct,fg_budget_pct,readback_ready_ms,cpu_copy_ms,upload_call_ms,present_call_ms,handoff_queue_ms,present_drops,width,height,wgc_arrivals_fps,source_ready_fps,source_submit_ms,backbuffer_copy_call_ms,midpoint_cpu_submit_ms,real_cpu_submit_ms,gpu_timer_samples,gpu_timer_missed,gpu_timer_failed,gpu_timer_disjoint,gpu_timer_pending,completion_pending,staging_full,staging_superseded,real_accepted,midpoint_accepted,real_abandoned,skip_capacity,skip_repeat,blocking_present,delivery_worker,delivery_queue_full,delivery_stale_midpoints,delivery_pair_age_ms,delivery_publish_ms,delivery_gpu_wait_ms,delivery_present_inflight_ms,delivery_slots_busy,delivery_output_pending,delivery_buffer_stalls,delivery_buffer_stall_ms,delivery_capacity_skips,delivery_mid_capacity_waits,accepted_multiplier,requested_multiplier,active_multiplier,output_width,output_height,enhancement_active,refresh_hz,fermi_native,source_timestamp_samples,source_cadence_ms,cpu_superseded,fg_local_mib,fg_nonlocal_mib,fg_local_budget_mib,fg_dedicated_capacity_mib,residency_full,residency_shared,residency_evicted,native_pool_mib,first_generated,second_generated,reader_mutex_misses,reader_mutex_call_ms,writer_mutex_misses,writer_mutex_call_ms,native_max_poll_gap_ms,native_max_fence_age_ms,native_shed_pairs,generated_attempts,native_dispatches_avoided,native_deadline_misses,native_rejected_phases,native_delivery_pct,native_wasted_phases,native_present_interval_p95_ms,distinct_input_fps,exact_repeats_suppressed,distinct_period_ms,age_bypasses,queue_bypasses,pacing_mode,native_present_interval_p99_ms,native_real_age_ms,native_expired_real_due,native_expired_deadline,native_production_ready_ms,native_production_samples,native_fence_watchdog_flushes,third_generated,limit_code\n";
         else std::cout<<"WARNING: persistent metrics unavailable."<<std::endl;
     }
     struct ContentProbe {
@@ -1243,6 +1289,11 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     bool minimized=false;
     bool warnedFullscreen=false;
     unsigned deliveryFull=0;double deliveryPublishMs=0;unsigned deliveryPublished=0;
+    auto narrow=[](std::wstring const& text){std::string out;for(wchar_t c:text)out+=c==L'\u00d7'?'x':c<128?static_cast<char>(c):'?';return out;};
+    bool linkSampled=false;std::ofstream limitLog(beside_exe(L"mirage-limit-log.txt"),std::ios::out|std::ios::trunc);
+    if(limitLog.is_open())limitLog<<"Mirage 0.5.5-test1\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
+        <<"\nmultiplier "<<opt.multiplier<<" pacing "<<opt.pacing<<" transfer "<<w<<"x"<<h<<" output "<<ow<<"x"<<oh<<" cap "<<opt.base
+        <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<'\n';
     while(pump()&&IsWindow(src)&&!stop.stopped()){
         if(delivery)delivery->check_failure();
         auto now=Clock::now();
@@ -1425,7 +1476,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 require(delivery->prepare(deliverySlot,ow,oh),"Native output preparation failed.");
             }
             bool midpointCapacity=eligible&&(delivery||available());
-            uint64_t midpointId=0,secondId=0;
+            uint64_t midpointId=0,secondId=0,thirdId=0;
             // Native unscaled phases can write directly to their private output texture.
             auto direct=[&](UINT plane)->DeliveryOutputBuffer*{
                 return delivery&&w==ow&&h==oh&&!extra?delivery->direct_target(plane):nullptr;
@@ -1439,7 +1490,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             int previous=(next+2)%3,older=historyCount>=2&&!cut?(next+1)%3:-1;
             if(eligible&&midpointCapacity){
                 midpointId=delivery?delivery->allocate_id():presentId+1;
-                ++fgAttempts;auto dispatchStart=Clock::now();gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,mode==3?1u:0u,false,older,firstTarget?firstTarget->write.get():nullptr);
+                ++fgAttempts;auto dispatchStart=Clock::now();gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,phase_code(mode,0),false,older,firstTarget?firstTarget->write.get():nullptr);
                 gpuTimer.stop();trackCompletion();
                 midpointCpuMs+=ms(Clock::now()-dispatchStart);
                 // Periodic nonblocking evidence, even without diagnostic markers.
@@ -1456,18 +1507,19 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                     fg.ctx->CopyResource(probe.staging.get(),rendered);
                     fg.ctx->CopyResource(probe.motionStaging.get(),p->motion.get());nextProbeAt=Clock::now()+5s;probeSecond=!probeSecond;
                 };
-                bool sampleLater=mode==3&&probeSecond;
+                bool sampleLater=mode>=3&&probeSecond;
                 if(!sampleLater)sampleMidpoint(midpointId,firstTarget?firstTarget->image.get():p->result.get());
                 midpointStart=Clock::now();
                 if(delivery){
                     if(!firstTarget)finishPhase(0);midpointAccepted=true;
-                    if(mode==3){
-                        secondId=delivery->allocate_id();++fgAttempts;auto secondStart=Clock::now();
-                        auto secondTarget=direct(1);
-                        gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,2,true,older,secondTarget?secondTarget->write.get():nullptr);gpuTimer.stop();trackCompletion();
-                        midpointCpuMs+=ms(Clock::now()-secondStart);
-                        if(sampleLater)sampleMidpoint(secondId,secondTarget?secondTarget->image.get():p->result.get());
-                        if(!secondTarget)finishPhase(1);
+                    // Remaining phases reuse the motion field estimated for the first.
+                    for(unsigned plane=1;plane+1<mode;++plane){
+                        auto extraId=delivery->allocate_id();(plane==1?secondId:thirdId)=extraId;
+                        ++fgAttempts;auto extraStart=Clock::now();auto extraTarget=direct(plane);
+                        gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,phase_code(mode,plane),true,older,extraTarget?extraTarget->write.get():nullptr);gpuTimer.stop();trackCompletion();
+                        midpointCpuMs+=ms(Clock::now()-extraStart);
+                        if(sampleLater&&plane==1)sampleMidpoint(extraId,extraTarget?extraTarget->image.get():p->result.get());
+                        if(!extraTarget)finishPhase(plane);
                     }
                 }
                 else if(present(true)){++generated;midpointAccepted=true;if(!reportedFirstMidpoint){reportedFirstMidpoint=true;std::cout<<"FG: first midpoint accepted (not proof of display)."<<std::endl;}}else ++fgPresentDrops;
@@ -1487,7 +1539,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 realCpuMs+=ms(Clock::now()-realStart);++realDispatches;
                 if(!realTarget)finishPhase(delivery->planes()-1);
                 auto publishStart=Clock::now();
-                delivery->publish(deliverySlot,sourceId,midpointId,secondId,repeat,marker,halfUs,frame->sourceAt);
+                delivery->publish(deliverySlot,sourceId,midpointId,secondId,repeat,marker,halfUs,frame->sourceAt,thirdId);
                 deliveryPublishMs+=ms(Clock::now()-publishStart);++deliveryPublished;
                 if(delivery->is_native())delivery->tick();
                 pair+=ms(Clock::now()-began);++pairCount;next=(next+1)%3;
@@ -1553,6 +1605,24 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
               <<","<<ss.util<<","<<ss.temp<<","<<fs.util<<","<<fs.temp<<","<<(sb>=0?sb*100:-1)<<","<<(fb>=0?fb*100:-1)<<","<<readbackMs/std::max(1u,captured)<<","<<copyMs/std::max(1u,captured)<<","<<uploadMs/std::max(1u,captured)<<","<<presentMs/std::max(1u,attempts)<<","<<queueMs/std::max(1u,captured)<<","<<presentDrops<<","<<w<<","<<h<<","<<arrivals/seconds<<","<<ready/seconds;
             std::cout<<"METRIC "<<metric.str()<<std::endl;
             auto avg=[](double sum,unsigned count){return count?sum/count:-1.0;};
+            LoadSample load;load.arrivals=arrivals/seconds;load.ready=ready/seconds;load.distinct=changed/seconds;
+            load.readbackMs=captured?readbackMs/captured:0;load.cadenceMs=cadence;load.presents=presents/seconds;
+            load.fgMs=gpuCount&&captured?gpuMs/gpuCount*fgAttempts/captured:0;
+            load.cap=static_cast<unsigned>(opt.base);load.hz=delivery?delivery->refresh_hz():60u;load.ringFull=full;
+            load.multiplier=paused?1u:delivery?(opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier)):(opt.multiplier==1?1u:2u);
+            load.generated=generated;load.wasted=wasted;
+            auto limit=classify(load);
+            std::ostringstream limitLine;limitLine<<std::fixed<<std::setprecision(1)<<"LIMIT "<<limit_text(limit)
+                <<" | game="<<load.arrivals<<" new="<<load.distinct<<" generated="<<generated/seconds<<" out="<<load.presents<<"/"<<load.hz<<"Hz mode="<<load.multiplier
+                <<"x | copyMs="<<load.readbackMs<<" fgMsPerFrame="<<load.fgMs<<" frameTimeMs="<<load.cadenceMs<<" late="<<wasted
+                <<" gpu%="<<ss.util<<"/"<<fs.util;
+            std::cout<<limitLine.str()<<std::endl;
+            if(limitLog.is_open()){limitLog<<ms(end-start)/1000.0<<"s "<<limitLine.str()<<'\n';limitLog.flush();}
+            // The link idles down on the desktop, so sample it again under game load.
+            if(!linkSampled&&end-start>10s){linkSampled=true;
+                auto a1=pci_link(srcAdapter.desc,false,"source-under-load"),b1=pci_link(a.desc,false,"fg-under-load");
+                if(limitLog.is_open())limitLog<<"PCIE under load: source "<<narrow(a1)<<", fg "<<narrow(b1)<<'\n';
+            }
             if(metricsFile.is_open()){
                 metricsFile<<ms(end-start)/1000.0<<','<<metric.str()<<','<<avg(sourceSubmitMs,captured)<<','<<avg(backCopyMs,attempts)<<','<<avg(midpointCpuMs,fgAttempts)<<','<<avg(realCpuMs,realDispatches)
                     <<','<<gpuCount<<','<<gpuTimer.missed<<','<<gpuTimer.failed<<','<<gpuTimer.disjointCount<<','<<gpuTimer.pending_count()<<','<<completions.size()<<','<<full<<','<<stale<<','<<realAccepted<<','<<generated<<','<<realAbandoned<<','<<skipCapacity<<','<<skipRepeat<<','<<(forceBlocking?1:0)<<','<<(delivery?1:0)<<','<<deliveryFull<<','<<deliveryStats.stale<<','<<avg(deliveryStats.ageMs,deliveryStats.pairs)<<','<<avg(deliveryPublishMs,deliveryPublished)<<','<<avg(deliveryStats.gpuWaitMs,deliveryStats.gpuWaits)<<','<<(delivery?delivery->inflight_ms():0.0)<<','<<(delivery?delivery->busy_slots():0)<<','<<(delivery?delivery->pending_output():0)<<','<<deliveryStats.bufferStalls<<','<<avg(deliveryStats.bufferStallMs,deliveryStats.bufferStalls)<<','<<deliveryStats.capacitySkips<<','<<deliveryStats.midRetries<<','<<(realAccepted?double(presents)/realAccepted:-1.0)<<','<<opt.multiplier<<','<<(delivery?(opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier)):(opt.multiplier==1?1u:2u))<<','<<ow<<','<<oh<<','<<(delivery&&(opt.enhance==1||(opt.enhance==2&&work.enhanced))?1:0)<<','<<(delivery?delivery->refresh_hz():0)<<','<<(delivery&&delivery->is_native()?1:0)<<','<<timestampSamples<<','<<producer.cadence_ms()<<','<<cpuSuperseded<<','<<memory.local<<','<<memory.nonlocal<<','<<memory.localBudget<<','<<memory.capacity<<','<<memory.resident<<','<<memory.shared<<','<<memory.evicted<<','<<(delivery?delivery->allocated_mib():-1)<<','<<deliveryStats.firstGenerated<<','<<deliveryStats.secondGenerated<<','<<deliveryStats.mutexMisses<<','<<deliveryStats.mutexMs<<','<<deliveryStats.producerMutexMisses<<','<<deliveryStats.producerMutexMs<<','<<deliveryStats.maxPollGapMs<<','<<deliveryStats.maxFenceAgeMs<<','<<deliveryStats.shedPairs
@@ -1561,7 +1631,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                     <<','<<changed/seconds<<','<<suppressed<<','<<distinct.period<<','<<ageSkips<<','<<queueSkips<<','<<opt.pacing
                     <<','<<deliveryStats.p95(99)<<','<<(nativeMetrics&&realAccepted?deliveryStats.realAge/realAccepted:-1.0)
                     <<','<<deliveryStats.realDueMisses<<','<<deliveryStats.deadlineMisses-deliveryStats.realDueMisses
-                    <<','<<avg(deliveryStats.productionMs,deliveryStats.productionSamples)<<','<<deliveryStats.productionSamples<<','<<deliveryStats.watchdogFlushes<<'\n';
+                    <<','<<avg(deliveryStats.productionMs,deliveryStats.productionSamples)<<','<<deliveryStats.productionSamples<<','<<deliveryStats.watchdogFlushes
+                    <<','<<deliveryStats.thirdGenerated<<','<<static_cast<int>(limit)<<'\n';
                 metricsFile.flush();
             }
             std::cout<<std::fixed<<std::setprecision(2)<<"PIPELINE wgcFps="<<arrivals/seconds<<" readyFps="<<ready/seconds<<" captureFps="<<captured/seconds
@@ -1644,15 +1715,15 @@ static double benchmark_score(Gpu const& s,Gpu const& f,Options const& o){
     constexpr int n=12;double upload=0,compute=0;
     for(int i=0;i<n;++i){
         upload+=p.upload(shifted.get(),1);
-        auto begin=Clock::now();p.generate(0,1,true,0,o.multiplier==3?1u:0u);
+        auto begin=Clock::now();p.generate(0,1,true,0,phase_code(o.multiplier,0));
         f.ctx->CopyResource(read.get(),p.result.get());D3D11_MAPPED_SUBRESOURCE m{};
         check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));f.ctx->Unmap(read.get(),0);
-        if(o.multiplier==3){p.generate(0,1,true,0,2,true);f.ctx->CopyResource(read.get(),p.result.get());
+        for(int plane=1;plane+1<o.multiplier;++plane){p.generate(0,1,true,0,phase_code(o.multiplier,plane),true);f.ctx->CopyResource(read.get(),p.result.get());
             check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));f.ctx->Unmap(read.get(),0);}
         compute+=ms(Clock::now()-begin);
     }
     std::cout<<"BENCH "<<w<<","<<h<<","<<upload/n<<","<<compute/n<<","<<(double(w)*h*4)/std::max(0.001,upload/n)/1000.0<<std::endl;
-    if(o.multiplier==3)std::cout<<"MULTIFRAME BENCH 3x: two intermediate readbacks per motion estimate; wall_ms="<<compute/n<<std::endl;
+    if(o.multiplier>=3)std::cout<<"MULTIFRAME BENCH "<<o.multiplier<<"x: "<<o.multiplier-1<<" intermediate readbacks per motion estimate; wall_ms="<<compute/n<<std::endl;
     return (upload+compute)/n;
 }
 // Probe opening a legacy shared resource only. Cross-adapter use needs verified
@@ -1739,7 +1810,12 @@ int wmain(int argc,wchar_t** argv) {
     try {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
-        auto opt=parse(argc,argv);auto all=adapters();
+        auto opt=parse_with_file(argc,argv);
+        if(opt.showOptions){
+            std::cout<<"OPTIONS multiplier="<<opt.multiplier<<" pacing="<<opt.pacing<<" transferHeight="<<opt.transferHeight<<" baseFps="<<opt.base
+                <<" fermiNative="<<opt.fermiNative<<" vsync="<<opt.vsync<<" gpuPriority="<<opt.gpuPriority<<std::endl;return 0;
+        }
+        auto all=adapters();
         if(opt.list||(!opt.test&&!opt.benchmark&&!opt.scaleTest&&!opt.fabricBenchmark&&!opt.deliveryTest&&!opt.outputBufferTest&&!opt.postTest&&!opt.nativeTest&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
         if(opt.warp) {
             require(!opt.deliveryTest,"Shared delivery test requires physical hardware; WARP is not a shared-resource compatibility gate.");

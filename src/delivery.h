@@ -12,7 +12,7 @@ struct DeliveryStats {
         return intervals[(intervals.size()*percentile-1)/100];
     }
     double presentMs=0,copyMs=0,ageMs=0,gpuWaitMs=0,bufferStallMs=0;
-    unsigned firstGenerated=0,secondGenerated=0,mutexMisses=0,producerMutexMisses=0;
+    unsigned firstGenerated=0,secondGenerated=0,thirdGenerated=0,mutexMisses=0,producerMutexMisses=0;
     double mutexMs=0,producerMutexMs=0;
     bool blocking=false;
 };
@@ -97,8 +97,9 @@ class FrameDelivery {
         Clock::time_point capture{},published{},due{},deadline{};
         int64_t step=0;
     };
-    std::array<NativeImage,9> nativeImages;
-    std::array<int,3> reservation{-1,-1,-1};
+    // Three packets of the largest multiplier; sized once in the constructor.
+    std::vector<NativeImage> nativeImages;
+    std::array<int,4> reservation{-1,-1,-1,-1};
     bool native=false,nativeBlocking=false;
     Clock::time_point nativeLastAccepted=Clock::now()-1s,nativeMonitorCheck{},nativeBlockedAt{};
     Clock::time_point nextSlot{};
@@ -213,7 +214,7 @@ class FrameDelivery {
             // Space accepted submissions even after a driver stall; the waitable chain
             // remains the final capacity gate.
             nativeLastAccepted=sync&&nativeBlocking?before:returned;++stats.accepted;
-            if(real){++stats.real;stats.realAge+=ms(returned-i.capture);}else{++stats.midpoints;if(i.phase==1)++stats.firstGenerated;else ++stats.secondGenerated;}
+            if(real){++stats.real;stats.realAge+=ms(returned-i.capture);}else{++stats.midpoints;if(i.phase==1)++stats.firstGenerated;else if(i.phase==2)++stats.secondGenerated;else ++stats.thirdGenerated;}
             // Keep the absolute deadlines assigned at publication. The spacing
             // guard above still prevents back-to-back presents after a stall.
             native_retire(i);
@@ -391,9 +392,11 @@ class FrameDelivery {
     }
 public:
     FrameDelivery(Gpu const& producer,Gpu consumer,Options const& o,UINT w,UINT h):fg(producer),output(std::move(consumer)),opt(o),swapW(w),swapH(h){
-        atlasPlanes=(o.multiplier==0||o.multiplier==3)?3u:2u;
+        atlasPlanes=multiplier_planes(o.multiplier);
         native=o.fermiNative;nativeBlocking=o.blockingPresent;
+        require(native||atlasPlanes<=3,"4x requires Fermi Native delivery.");
         if(native){
+            nativeImages=std::vector<NativeImage>(atlasPlanes==4?12:9);
             budget_guard(fg,UINT64(w)*h*4*nativeImages.size());
             for(auto& i:nativeImages){i.buffer.init(fg);D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};check_hresult(fg.dev->CreateQuery(&q,i.productionFence.put()));}
             stats.blocking=nativeBlocking;return;
@@ -459,7 +462,7 @@ public:
             return;
         }
         done=false;worker=std::jthread([this](std::stop_token token){run(token);});}
-    int reserve(unsigned wanted=3,bool automatic=false){
+    int reserve(unsigned wanted=4,bool automatic=false){
         if(native){
             unsigned queuedReal=0,free=0;
             for(auto const& i:nativeImages){if(i.state==2&&i.phase==0)++queuedReal;if(!i.state)++free;}
@@ -509,9 +512,9 @@ public:
         auto& s=slots[i];require(s.locked&&plane<s.shared.planes,"Output slot or plane invalid.");
         fg.ctx->CopySubresourceRegion(s.shared.write.get(),0,0,plane*s.shared.h,0,image,0,nullptr);
     }
-    void publish(int i,uint64_t source,uint64_t midpoint,uint64_t second,bool repeat,bool marker,int64_t half,Clock::time_point capture){
+    void publish(int i,uint64_t source,uint64_t midpoint,uint64_t second,bool repeat,bool marker,int64_t half,Clock::time_point capture,uint64_t third=0){
         if(native){
-            auto now=Clock::now();unsigned count=1+(midpoint?1:0)+(second?1:0);
+            auto now=Clock::now();unsigned count=1+(midpoint?1:0)+(second?1:0)+(third?1:0);
             using us=std::chrono::microseconds;
             int64_t step=frame_step_us(half*2,count,nativeRefreshUs,true);
             // Fractional generation alternates one- and two-image packets.
@@ -525,7 +528,7 @@ public:
             auto slack=us(opt.pacing==0?nativeRefreshUs:opt.pacing==1?nativeRefreshUs*2:nativeRefreshUs*3);
             for(UINT plane=0;plane<atlasPlanes;++plane){
                 bool real=plane==atlasPlanes-1;
-                uint64_t id=real?allocate_id():(plane==0?midpoint:second);
+                uint64_t id=real?allocate_id():(plane==0?midpoint:plane==1?second:third);
                 if(reservation[plane]<0){require(!id,"Missing reserved phase.");continue;}
                 auto& img=nativeImages[reservation[plane]];
                 if(!id){img.state=0;continue;}
@@ -611,6 +614,50 @@ public:
         require(nativeCount()==0,"Native queue cleanup timed out.");
         std::cout<<"FERMI NATIVE TEST: three independent phases, payloads, query retirement and queue bound verified.\n";return 0;
     }
+    // 4x: four ordered payloads per packet, two full packets queued at once, clean drain.
+    int test_native_quad(){
+        require(native&&atlasPlanes==4&&nativeImages.size()==12,"Native quad diagnostic requires 4x.");
+        constexpr UINT w=64,h=32;
+        auto input=texture(fg,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0);
+        auto read=texture(fg,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
+        std::vector<uint8_t> pixels(size_t(w)*h*4);
+        auto value=[](unsigned round,unsigned packet,unsigned plane){return static_cast<uint8_t>(round*11+packet*90+plane*20+1);};
+        for(unsigned round=0;round<4;++round){
+            for(unsigned packet=0;packet<2;++packet){
+                int slot=reserve(4,true);require(slot>=0&&admitted(4)==4&&prepare(slot,w,h),"Quad reservation failed.");
+                for(UINT plane=0;plane<4;++plane){
+                    std::fill(pixels.begin(),pixels.end(),value(round,packet,plane));
+                    fg.ctx->UpdateSubresource(input.get(),0,nullptr,pixels.data(),w*4,0);copy_image(slot,input.get(),plane);
+                }
+                auto a=allocate_id(),b=allocate_id(),c=allocate_id();
+                publish(slot,round*2+packet+1,a,b,false,false,16667,Clock::now(),c);
+            }
+            require(nativeCount()==8&&reserve(4,true)<0,"Quad queue bound failed.");
+            Clock::time_point lastDue{};
+            for(unsigned n=0;n<8;++n){
+                NativeImage* best=nullptr;
+                for(auto& i:nativeImages)if(i.state==2&&(!best||i.source<best->source||(i.source==best->source&&native_order(i.phase)<native_order(best->phase))))best=&i;
+                require(best&&best->phase==(n%4==3?0u:n%4+1),"Quad display order failed.");
+                require(best->due>=lastDue&&best->deadline>=best->due,"Quad deadlines are not chronological.");lastDue=best->due;
+                fg.ctx->CopyResource(read.get(),best->buffer.image.get());
+                D3D11_MAPPED_SUBRESOURCE map{};check_hresult(fg.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&map));
+                bool match=true;for(UINT y=0;y<h;++y)for(UINT x=0;x<w*4;++x)if(static_cast<const uint8_t*>(map.pData)[size_t(y)*map.RowPitch+x]!=value(round,n/4,n%4))match=false;
+                fg.ctx->Unmap(read.get(),0);require(match,"Quad payload mismatch.");native_retire(*best);
+            }
+            auto until=Clock::now()+10s;while(nativeCount()&&Clock::now()<until){native_poll();std::this_thread::sleep_for(1ms);}
+            require(!nativeCount(),"Quad pool failed to drain.");
+        }
+        for(unsigned phases:{1u,2u,3u,4u}){
+            int slot=reserve(4,true);require(slot>=0,"Quad trim reservation failed.");trim_reservation(phases);
+            require(admitted(4)==phases&&reservation[3]>=0&&prepare(slot,w,h),"Quad trim changed the real slot.");
+            for(UINT j=0;j+1<phases;++j)copy_image(slot,input.get(),j);copy_image(slot,input.get(),3);
+            publish(slot,99,phases>1?allocate_id():0,phases>2?allocate_id():0,false,false,16667,Clock::now(),phases>3?allocate_id():0);
+            require(nativeCount()==phases,"Quad trimmed publish failed.");native_clear();
+            auto until=Clock::now()+10s;while(nativeCount()&&Clock::now()<until){native_poll();std::this_thread::sleep_for(1ms);}
+            require(!nativeCount(),"Quad trimmed drain failed.");
+        }
+        std::cout<<"FERMI NATIVE 4X TEST: ordered payloads, two-packet bound, trimming and retirement verified.\n";return 0;
+    }
     void shutdown(){
         if(native){if(nativeTrace.is_open()){nativeTrace.flush();nativeTrace.close();}return;}
         if(!worker.joinable())return;
@@ -621,7 +668,9 @@ public:
     }
 };
 static int native_test(Gpu const& g){
-    Options o;o.fermiNative=true;o.multiplier=3;FrameDelivery delivery(g,g,o,64,32);return delivery.test_native_pool();
+    Options o;o.fermiNative=true;o.multiplier=3;
+    {FrameDelivery delivery(g,g,o,64,32);delivery.test_native_pool();}
+    o.multiplier=4;FrameDelivery quad(g,g,o,64,32);return quad.test_native_quad();
 }
 static int delivery_test(Gpu const& producer,Gpu const& output){
     constexpr UINT w=64,h=32;

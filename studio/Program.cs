@@ -398,7 +398,7 @@ internal sealed class Studio : Form
                             case "fg":if(v==""||adapters.Any(a=>a.Identity==v)){p.FG=v;p.Output="";}break;
                             case "quality":p.Quality=Math.Clamp(n,0,2);break;
                             case "pacing":p.Pacing=Math.Clamp(n,0,2);break;
-                            case "mult":p.Mult=Math.Clamp(n,0,3);break;
+                            case "mult":p.Mult=Math.Clamp(n,0,4);break;
                             case "outputHeight":if(n==0||n==720||n==1080)p.OutputHeight=n;break;
                             case "enhance":p.Enhance=Math.Clamp(n,0,2);break;
                             case "cap":p.Cap=Math.Clamp(n,10,60);break;

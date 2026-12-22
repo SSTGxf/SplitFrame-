@@ -25,7 +25,7 @@ jobs:
         shell: pwsh
         run: |
           $results = @()
-          foreach ($multiplier in @(2,3)) {
+          foreach ($multiplier in @(2,3,4)) {
             for ($sample = 0; $sample -lt 4; $sample++) {
               $lines = & build/Release/Mirage.exe --benchmark --warp --width 960 --height 540 --quality 0 --multiplier $multiplier
               if ($LASTEXITCODE -ne 0) { throw "Multiplier benchmark failed: $multiplier" }

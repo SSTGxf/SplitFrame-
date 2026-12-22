@@ -1,5 +1,13 @@
 # SplitFrame Studio / Mirage v0.5.4 (display-delivery candidate)
 
+## v0.5.5-test1 — 4×, GPU priority and limit readout
+
+- Fermi Native accepts `--multiplier 4`: phases at one-quarter, one-half and three-quarters from one motion estimate. The refresh budget still limits it, so 30 source FPS needs 120 Hz or more to show every phase. Other delivery modes fall back to 3×. Low Latency pacing keeps its 2× ceiling.
+- Both GPU devices request thread priority 7 so short copies are scheduled ahead of queued game work. `--gpu-priority 0` turns it off for comparison. The log reports whether the driver accepted it.
+- A `LIMIT` line once per second names the first saturated stage: source copy, FG GPU, late frames, monitor refresh, capture cap, multiplier or pacing. It is also written to `mirage-limit-log.txt` next to Mirage.exe, with the PCIe link sampled again after ten seconds. It is a heuristic based on accepted presents, not displayed frames.
+- Live sessions read extra arguments from `mirage-options.txt` next to Mirage.exe, after Studio's own. `--show-options` prints the result.
+- Physical throughput, latency and image quality remain unverified.
+
 ## v0.5.4 — Synchronized native delivery
 
 Native interpolation requests synchronized presentation unless explicitly using fast legacy mode. Separate production and retirement events allow ordered same-context copies without a CPU production-fence wait. A drained queue rebases its schedule after stalls. The dashboard distinguishes accepted submissions from a completed 20-second ETW measurement; numeric ETW correlation is included in opted-in telemetry. Automatic display checks default on for new preferences; existing settings are retained. If an existing profile has automatic display verification disabled, enable it in Settings or use Verify displayed FPS while the game is focused. Successful Present calls do not establish displayed FPS. WARP tests are not physical display proof. Validate displayed midpoint counts, pacing, and distinct content on real hardware before calling the release stable.

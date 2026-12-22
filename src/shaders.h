@@ -19,6 +19,10 @@ float4 tagged(float3 c,int2 p) {
     }
     return float4(c,1);
 }
+// 0 midpoint, 1/2 thirds, 3/4 outer quarters (4x uses 3,0,4).
+float phaseTime(){
+    return padding.z==1?1.0/3.0:padding.z==2?2.0/3.0:padding.z==3?0.25:padding.z==4?0.75:0.5;
+}
 float luminance(float3 c) { return dot(c, float3(0.2126,0.7152,0.0722)); }
 float cost(int2 origin, int2 d, int stride) {
     float err = 0;
@@ -131,7 +135,7 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
         [branch] if (m.z<0.12) {
             int2 d=int2(m.xy);
             // Phase zero retains the exact 2x integer motion path.
-            float t=padding.z==1?1.0/3.0:padding.z==2?2.0/3.0:0.5;
+            float t=phaseTime();
             int2 da=d,db=d;
             if(padding.z!=0){
                 da=int2(round(float2(d)*(2.0*t)));
@@ -172,14 +176,14 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
         if((padding.y&1u)!=0){
             float3 a=prevImage.Load(int3(p,0)).rgb;
             float3 b=nextImage.Load(int3(p,0)).rgb;
-            float t=padding.z==1?1.0/3.0:padding.z==2?2.0/3.0:0.5;
+            float t=phaseTime();
             imageOut[id.xy]=tagged(lerp(a,b,t),p);
             return;
         }
     }
     // A low-confidence first-third frame should not jump ahead to the next endpoint.
     // Midpoint and second-third retain the conservative next-endpoint fallback.
-    if(mode==1 && padding.z==1){imageOut[id.xy]=tagged(prevImage.Load(int3(p,0)).rgb,p);return;}
+    if(mode==1 && (padding.z==1||padding.z==3)){imageOut[id.xy]=tagged(prevImage.Load(int3(p,0)).rgb,p);return;}
     imageOut[id.xy]=tagged(nextImage.Load(int3(p,0)).rgb,p);
 }
 
