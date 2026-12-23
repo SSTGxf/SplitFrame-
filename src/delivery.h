@@ -1,8 +1,21 @@
 #pragma once
 // Included after the D3D11, Options, Clock and window helpers in main.cpp.
+// Desktop composition clock, in the same microseconds as Clock.
+struct VBlank{int64_t at=0,period=0;};
+static VBlank compositor_vblank(){
+    static auto query=reinterpret_cast<HRESULT(WINAPI*)(HWND,DWM_TIMING_INFO*)>(reinterpret_cast<void*>(GetProcAddress(LoadLibraryW(L"dwmapi.dll"),"DwmGetCompositionTimingInfo")));
+    DWM_TIMING_INFO info{};info.cbSize=sizeof(info);LARGE_INTEGER frequency{},now{};
+    if(!query||FAILED(query(nullptr,&info))||!info.qpcRefreshPeriod||!QueryPerformanceFrequency(&frequency)||!QueryPerformanceCounter(&now))return {};
+    auto steady=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+    double scale=1000000.0/double(frequency.QuadPart);
+    VBlank v;v.period=static_cast<int64_t>(double(info.qpcRefreshPeriod)*scale+0.5);
+    v.at=steady-static_cast<int64_t>(double(now.QuadPart-static_cast<LONGLONG>(info.qpcVBlank))*scale);
+    if(v.period<3000||v.period>50000||steady-v.at>2000000||v.at-steady>2000000)return {};
+    return v;
+}
 struct DeliveryStats {
     unsigned accepted=0,midpoints=0,real=0,rejected=0,attempts=0,abandoned=0,realRejected=0,retries=0,stale=0,pairs=0,gpuWaits=0,capacitySkips=0,midRetries=0,bufferStalls=0;
-    double maxPollGapMs=0,maxFenceAgeMs=0;unsigned shedPairs=0,deadlineMisses=0,failedPhases=0;
+    double maxPresentMs=0,maxPollGapMs=0,maxFenceAgeMs=0;unsigned shedPairs=0,deadlineMisses=0,failedPhases=0;
     std::vector<double> intervals;
     double realAge=0;unsigned realDueMisses=0;
     double productionMs=0;unsigned productionSamples=0,watchdogFlushes=0;
@@ -103,6 +116,8 @@ class FrameDelivery {
     bool native=false,nativeBlocking=false;
     Clock::time_point nativeLastAccepted=Clock::now()-1s,nativeMonitorCheck{},nativeBlockedAt{};
     SourceTimeline timeline;
+    VBlank vblank;Clock::time_point vblankCheck{};int64_t lastSubmit=0;
+    unsigned queuedReals()const{return opt.pacing==0?2u:3u;}
     int64_t nativeRefreshUs=16667,timelineOffset=0;
     std::ofstream nativeTrace;
     unsigned nativeCount()const{unsigned n=0;for(auto const& i:nativeImages)if(i.state)++n;return n;}
@@ -158,6 +173,7 @@ class FrameDelivery {
             }
             nativeMonitorCheck=now+1s;
         }
+        if(now>=vblankCheck){vblank=(opt.vsync&&!opt.fastLegacy&&!opt.queuedPresent)?vblankSource():VBlank{};vblankCheck=now+200ms;}
         if(!visible){native_clear();return;}
         NativeImage* selected=nullptr;
         for(auto& i:nativeImages)if(i.state==2&&(!selected||i.source<selected->source||(i.source==selected->source&&native_order(i.phase)<native_order(selected->phase))))selected=&i;
@@ -169,8 +185,11 @@ class FrameDelivery {
         // Allow bounded wake-up jitter without pushing every later slot back.
         auto spacing=std::chrono::microseconds(native_spacing_us(nativeRefreshUs,sync));
         auto due=std::max(i.due,nativeLastAccepted+spacing);
+        // Composed mode: an image goes to the refresh nearest its due time.
+        bool composed=vblank.period>0;
+        if(composed)due=i.due-std::chrono::microseconds(vblank.period/2);
         // Compare with the usable slot, but never displace the associated real frame.
-        auto late=std::chrono::duration_cast<std::chrono::microseconds>(now-due).count();
+        auto late=std::chrono::duration_cast<std::chrono::microseconds>(now-(composed?i.due:due)).count();
         bool realDue=false;
         if(!real)for(auto const& q:nativeImages)
             if(q.state==2&&!q.phase&&q.source==i.source&&now>=q.due+std::chrono::microseconds(nativeRefreshUs/2))realDue=true;
@@ -179,6 +198,7 @@ class FrameDelivery {
             native_retire(i);return;
         }
         if(now<due)return;
+        if(composed&&!refresh_slot_open(std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count(),vblank.at,vblank.period,lastSubmit))return;
         if(i.buffer.pending){
             // Only an earlier rejected copy blocks retry. Production and the next copy
             // share one ordered immediate context; CPU waiting for production is unnecessary.
@@ -200,14 +220,15 @@ class FrameDelivery {
         stats.copyMs+=ms(Clock::now()-copyStart);
         auto before=Clock::now();auto qb=qpc();++stats.attempts;
         presentStarted=monotonic_us();
-        auto hr=swap->Present(sync?1u:0u,nativeBlocking?0:DXGI_PRESENT_DO_NOT_WAIT);
-        presentStarted=0;auto qe=qpc();stats.presentMs+=ms(Clock::now()-before);
+        auto hr=swap->Present(sync&&!composed?1u:0u,nativeBlocking?0:DXGI_PRESENT_DO_NOT_WAIT);
+        presentStarted=0;auto qe=qpc();{auto spent=ms(Clock::now()-before);stats.presentMs+=spent;stats.maxPresentMs=std::max(stats.maxPresentMs,spent);}
         auto id=i.retries?allocate_id():i.id;
         if(nativeTrace.is_open()&&id<=1000000){nativeTrace<<GetCurrentProcessId()<<','<<id<<','<<i.source<<','<<(real?(i.repeat?"repeat":"real"):"midpoint")<<','<<qb<<','<<qe<<','<<(hr==S_OK?1:0)<<','<<static_cast<long>(hr)<<','<<(i.marker?1:0)<<'\n';}
         if(!nativeBlocking&&(hr==DXGI_ERROR_INVALID_CALL||hr==DXGI_ERROR_UNSUPPORTED||hr==E_INVALIDARG)){nativeBlocking=true;std::cout<<"FERMI NATIVE: driver requires blocking Present."<<std::endl;}
         else if(FAILED(hr)&&hr!=DXGI_ERROR_WAS_STILL_DRAWING)check_hresult(hr);
         if(hr==S_OK){
             auto returned=Clock::now();
+            lastSubmit=std::chrono::duration_cast<std::chrono::microseconds>(before.time_since_epoch()).count();
             if(lastReturn!=Clock::time_point{}&&stats.intervals.size()<4096)
                 stats.intervals.push_back(ms(returned-lastReturn));
             lastReturn=returned;
@@ -393,12 +414,15 @@ class FrameDelivery {
         done=true;
     }
 public:
+    VBlank (*vblankSource)()=compositor_vblank;
+    bool composed()const{return vblank.period>0;}
+    double refresh_ms()const{return vblank.period/1000.0;}
     FrameDelivery(Gpu const& producer,Gpu consumer,Options const& o,UINT w,UINT h):fg(producer),output(std::move(consumer)),opt(o),swapW(w),swapH(h){
         atlasPlanes=multiplier_planes(o.multiplier);
         native=o.fermiNative;nativeBlocking=o.blockingPresent;
         require(native||atlasPlanes<=3,"4x requires Fermi Native delivery.");
         if(native){
-            nativeImages=std::vector<NativeImage>(atlasPlanes==4?12:9);
+            nativeImages=std::vector<NativeImage>(atlasPlanes==4?16:12);
             budget_guard(fg,UINT64(w)*h*4*nativeImages.size());
             for(auto& i:nativeImages){i.buffer.init(fg);D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};check_hresult(fg.dev->CreateQuery(&q,i.productionFence.put()));}
             stats.blocking=nativeBlocking;return;
@@ -466,7 +490,7 @@ public:
             for(auto const& i:nativeImages){if(i.state==2&&i.phase==0)++queuedReal;if(!i.state)++free;}
             wanted=std::min(wanted,atlasPlanes);
             unsigned count=native_admit(wanted,free,automatic);
-            if(queuedReal>=(opt.pacing==0?1u:2u)||!count){
+            if(queuedReal>=queuedReals()||!count){
                 if(nativeBlockedAt==Clock::time_point{})nativeBlockedAt=Clock::now();return -1;
             }
             if(nativeBlockedAt!=Clock::time_point{}){++stats.bufferStalls;stats.bufferStallMs+=ms(Clock::now()-nativeBlockedAt);nativeBlockedAt={};}
@@ -535,7 +559,7 @@ public:
                 img.capture=capture;img.published=now;img.step=step;
                 img.due=real?tail:anchor+us(step*plane);
                 // A phase over half a refresh late is skipped, which also drains any backlog.
-                img.deadline=real?tail+slack:img.due+us(opt.pacing==0?nativeRefreshUs/2:nativeRefreshUs*3/4);
+                img.deadline=real?tail+slack:img.due+us(vblank.period>0?nativeRefreshUs*5/4:opt.pacing==0?nativeRefreshUs/2:nativeRefreshUs*3/4);
                 // Production is measured independently. The immediate context guarantees
                 // write -> backbuffer copy ordering without waiting for this event on CPU.
                 fg.ctx->End(img.productionFence.get());img.productionAt=Clock::now();img.productionPending=true;img.state=2;
@@ -607,34 +631,34 @@ public:
             while(nativeCount()&&Clock::now()<until){native_poll();std::this_thread::sleep_for(1ms);}
             require(!nativeCount(),"Trimmed texture retirement failed.");
         }
-        // Two real frames maximum, even with spare physical buffers.
-        for(unsigned i=0;i<2;++i){int slot=reserve();require(slot>=0&&prepare(slot,w,h),"Native queue reservation failed.");copy_image(slot,input.get(),2);publish(slot,10+i,0,0,false,false,25000,Clock::now());}
-        require(reserve()<0,"Native admission exceeded two queued real frames.");native_clear();
+        // Three real frames maximum, even with spare physical buffers.
+        for(unsigned i=0;i<3;++i){int slot=reserve();require(slot>=0&&prepare(slot,w,h),"Native queue reservation failed.");copy_image(slot,input.get(),2);publish(slot,10+i,0,0,false,false,25000,Clock::now());}
+        require(reserve()<0,"Native admission exceeded three queued real frames.");native_clear();
         auto deadline=Clock::now()+10s;while(nativeCount()&&Clock::now()<deadline){native_poll();std::this_thread::sleep_for(1ms);}
         require(nativeCount()==0,"Native queue cleanup timed out.");
         std::cout<<"FERMI NATIVE TEST: three independent phases, payloads, query retirement and queue bound verified.\n";return 0;
     }
     // 4x: four ordered payloads per packet, two full packets queued at once, clean drain.
     int test_native_quad(){
-        require(native&&atlasPlanes==4&&nativeImages.size()==12,"Native quad diagnostic requires 4x.");
+        require(native&&atlasPlanes==4&&nativeImages.size()==16,"Native quad diagnostic requires 4x.");
         constexpr UINT w=64,h=32;
         auto input=texture(fg,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0);
         auto read=texture(fg,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
         std::vector<uint8_t> pixels(size_t(w)*h*4);
-        auto value=[](unsigned round,unsigned packet,unsigned plane){return static_cast<uint8_t>(round*11+packet*90+plane*20+1);};
+        auto value=[](unsigned round,unsigned packet,unsigned plane){return static_cast<uint8_t>(round*7+packet*70+plane*15+1);};
         for(unsigned round=0;round<4;++round){
-            for(unsigned packet=0;packet<2;++packet){
+            for(unsigned packet=0;packet<3;++packet){
                 int slot=reserve(4,true);require(slot>=0&&admitted(4)==4&&prepare(slot,w,h),"Quad reservation failed.");
                 for(UINT plane=0;plane<4;++plane){
                     std::fill(pixels.begin(),pixels.end(),value(round,packet,plane));
                     fg.ctx->UpdateSubresource(input.get(),0,nullptr,pixels.data(),w*4,0);copy_image(slot,input.get(),plane);
                 }
                 auto a=allocate_id(),b=allocate_id(),c=allocate_id();
-                publish(slot,round*2+packet+1,a,b,false,false,16667,Clock::now(),c);
+                publish(slot,round*3+packet+1,a,b,false,false,16667,Clock::now(),c);
             }
-            require(nativeCount()==8&&reserve(4,true)<0,"Quad queue bound failed.");
+            require(nativeCount()==12&&reserve(4,true)<0,"Quad queue bound failed.");
             Clock::time_point lastDue{};
-            for(unsigned n=0;n<8;++n){
+            for(unsigned n=0;n<12;++n){
                 NativeImage* best=nullptr;
                 for(auto& i:nativeImages)if(i.state==2&&(!best||i.source<best->source||(i.source==best->source&&native_order(i.phase)<native_order(best->phase))))best=&i;
                 require(best&&best->phase==(n%4==3?0u:n%4+1),"Quad display order failed.");
@@ -656,7 +680,7 @@ public:
             auto until=Clock::now()+10s;while(nativeCount()&&Clock::now()<until){native_poll();std::this_thread::sleep_for(1ms);}
             require(!nativeCount(),"Quad trimmed drain failed.");
         }
-        std::cout<<"FERMI NATIVE 4X TEST: ordered payloads, two-packet bound, trimming and retirement verified.\n";return 0;
+        std::cout<<"FERMI NATIVE 4X TEST: ordered payloads, three-packet bound, trimming and retirement verified.\n";return 0;
     }
     void shutdown(){
         if(native){if(nativeTrace.is_open()){nativeTrace.flush();nativeTrace.close();}return;}

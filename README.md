@@ -1,5 +1,12 @@
 # SplitFrame Studio / Mirage v0.5.4 (display-delivery candidate)
 
+## v0.5.5-test4 — Refresh-aligned delivery
+
+- Native delivery submits at most one image per desktop refresh, aligned to the DWM composition clock, with a sync interval of zero. A driver that blocks inside Present can no longer stall capture and generation. `--queued-present` restores the previous VSync queue. If DWM timing is unavailable it falls back automatically.
+- Handles composition-quantized capture. A 30.0 FPS game on a 59.8 Hz display crosses a refresh boundary about every 5.5 seconds and briefly delivers one- and three-refresh intervals, which caused periodic drops. The cadence estimate is slower, the timeline tolerates a full source period, and Balanced allows three queued real frames.
+- CPU motion runs off the presenting thread. `LIMIT` lines add mean/max Present time, the longest loop gap and the measured refresh period.
+- Emulated chain only: 30 FPS into 59.82 Hz with quantized capture and blocking Present went from 58.2 to 59.5 displayed per second, and the worst second from 54 to 57 during warm-up and 59 afterwards. Physical results are pending.
+
 ## v0.5.5-test3 — Output pacing
 
 - Fixes output capped near 54 FPS on a 60 Hz display. Software spacing waited a full refresh after each Present returned, so timer overhead alone kept it below the refresh rate. VSync now paces output and full-queue presents are retried until their deadline.

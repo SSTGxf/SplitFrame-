@@ -180,9 +180,12 @@ struct SourceTimeline{
     constexpr void reset(){*this=SourceTimeline{};}
     // Returns the due time of the first image in this packet.
     constexpr int64_t anchor(int64_t capture,int64_t now,int64_t cadence,int64_t refresh){
+        if(cadence<1000)cadence=1000;
         int64_t error=capture-(clock+cadence);
-        if(!active||error>cadence/2||error<-cadence/2){clock=capture;delay=now-capture;active=true;}
-        else clock+=cadence+error/8;
+        // Capture is quantized to desktop composition: 30 FPS on 59.8 Hz periodically
+        // alternates one- and three-refresh intervals. That is jitter, not a new clock.
+        if(!active||error>cadence||error<-cadence){clock=capture;delay=now-capture;active=true;}
+        else clock+=cadence+error/12;
         int64_t need=now-clock;
         if(need>delay)delay=need;else delay-=(delay-need)/48;
         int64_t at=clock+delay,floor=tail+refresh/2;
@@ -209,6 +212,16 @@ constexpr bool timeline_test(){
     return due>=20004000&&due<=20004001;
 }
 static_assert(timeline_test());
+// One submission per desktop refresh, in the part of the interval that is safely
+// after the previous composition and before the next one.
+constexpr bool refresh_slot_open(int64_t now,int64_t vblank,int64_t period,int64_t lastSubmit){
+    if(period<=0)return true;
+    int64_t since=(now-vblank)%period;if(since<0)since+=period;
+    return since>=period/8&&since<=period*7/8&&lastSubmit<now-since;
+}
+static_assert(refresh_slot_open(1005000,1000000,16667,990000)&&!refresh_slot_open(1005000,1000000,16667,1003000));
+static_assert(!refresh_slot_open(1000500,1000000,16667,980000)&&!refresh_slot_open(1016000,1000000,16667,980000));
+static_assert(refresh_slot_open(1005000,1050000,16667,980000));
 constexpr bool native_recovery_test(){
     for(int64_t stall=25000;stall<=200000;stall*=2){
         auto now=1000000+stall;SourceTimeline t;t.anchor(900000,900000,33333,16667);t.anchor(933333,933333,33333,16667);
@@ -223,14 +236,17 @@ static_assert(native_order(1)<native_order(2)&&native_order(2)<native_order(3)&&
 
 // Intervals between changed inputs, independent of raw WGC events.
 struct DistinctCadence {
-    double period=0;
+    double period=0,recent=0;
     unsigned samples=0;
     constexpr void observe(double delta){
         if(delta<=0)return;
-        if(delta>250){period=0;samples=0;return;}
-        double weight=samples<8?1.0/(samples+1):0.125;
-        period+=(delta-period)*weight;
-        if(samples<8)++samples;
+        if(delta>250){period=recent=0;samples=0;return;}
+        // Composition-quantized capture alternates long and short intervals, so the
+        // working estimate is slow. A sustained change in game FPS takes over quickly.
+        double fast=samples<8?1.0/(samples+1):0.125,slow=samples<48?1.0/(samples+1):1.0/48;
+        recent+=(delta-recent)*fast;period+=(delta-period)*slow;
+        if(samples<48)++samples;
+        if(samples>=8&&(recent>period*1.3||recent<period*0.7)){period=recent;samples=8;}
     }
 };
 constexpr bool test_distinct_cadence(){
@@ -242,6 +258,16 @@ constexpr bool test_distinct_cadence(){
     return total==60&&c.samples==0&&c.period==0;
 }
 static_assert(test_distinct_cadence());
+constexpr bool cadence_stability_test(){
+    DistinctCadence c;
+    for(int i=0;i<60;++i)c.observe(33.33);
+    // Beat window: one-, two- and three-refresh intervals with an unchanged average.
+    for(int i=0;i<10;++i){c.observe(16.7);if(c.period<32.4)return false;c.observe(50.1);c.observe(33.4);}
+    if(c.period<32.4||c.period>34.4)return false;
+    for(int i=0;i<20;++i)c.observe(16.7);
+    return c.period<20;
+}
+static_assert(cadence_stability_test());
 constexpr int next_transfer(int current,bool down,bool allow360){
     if(down)return current>720?720:current>540?540:allow360?360:540;
     return current<540?540:current<720?720:1080;

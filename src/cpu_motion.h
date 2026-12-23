@@ -12,6 +12,7 @@
 #include <mutex>
 #include <stop_token>
 #include <thread>
+#include <atomic>
 #include <vector>
 class CpuMotion {
     static constexpr int kPad=64,kLevels=4;
@@ -144,9 +145,27 @@ class CpuMotion {
             done.notify_one();
         }
     }
+    // Optional driver thread so the presenter keeps ticking while a pair is searched.
+    std::mutex asyncMutex;std::condition_variable_any asyncWake;
+    struct Request{const uint8_t* data=nullptr;int w=0,h=0;bool search=false;} request;
+    std::atomic_bool finished{true};bool outcome=false;std::jthread driver;
+    void drive(std::stop_token stop){
+        for(;;){
+            Request r;
+            {std::unique_lock lock(asyncMutex);if(!asyncWake.wait(lock,stop,[&]{return request.data!=nullptr;}))return;r=request;request={};}
+            outcome=frame(r.data,r.w,r.h,r.search);finished.store(true,std::memory_order_release);
+        }
+    }
 public:
+    // The pixels must stay valid until ready() returns true.
+    void begin(const uint8_t* bgra,int width,int height,bool search){
+        finished=false;{std::lock_guard lock(asyncMutex);request={bgra,width,height,search};}asyncWake.notify_one();
+    }
+    bool ready()const{return finished.load(std::memory_order_acquire);}
+    bool result()const{return outcome;}
     std::vector<float> texels; // RGBA32F, one per 16-pixel block
-    CpuMotion():helper([this](std::stop_token s){run(s);}){}
+    CpuMotion():helper([this](std::stop_token s){run(s);}),driver([this](std::stop_token s){drive(s);}){}
+    ~CpuMotion(){driver.request_stop();if(driver.joinable())driver.join();}
     CpuMotion(CpuMotion const&)=delete;CpuMotion& operator=(CpuMotion const&)=delete;
     int width()const{return bw;}
     int height()const{return bh;}

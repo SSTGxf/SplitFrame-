@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <mmsystem.h>
+#include <dwmapi.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
@@ -680,7 +681,7 @@ struct Options {
     bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
     bool captureOnly=false,sameAdapterTest=false;
     bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false,showOptions=false,motionTest=false;
-    int gpuPriority=1,cpuMotion=1;bool sharedDelivery=false;
+    int gpuPriority=1,cpuMotion=1;bool sharedDelivery=false,queuedPresent=false;
     int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent,tracePath;
@@ -719,6 +720,7 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--native-test")o.nativeTest=true;
         else if(a==L"--gpu-priority")o.gpuPriority=integer();
         else if(a==L"--shared-delivery")o.sharedDelivery=true;
+        else if(a==L"--queued-present")o.queuedPresent=true;
         else if(a==L"--cpu-motion")o.cpuMotion=integer();
         else if(a==L"--motion-test")o.motionTest=true;
         else if(a==L"--show-options")o.showOptions=true;
@@ -1098,7 +1100,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     GraphicsCaptureItem item{nullptr};
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
-    std::cout<<"BUILD 0.5.5-test3 (paced delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
+    std::cout<<"BUILD 0.5.5-test4 (refresh-aligned delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
     if(opt.gpuPriority){raise_priority(source,"source");raise_priority(fg,"fg");}
     else std::cout<<"GPU PRIORITY off"<<std::endl;
     int chosenHeight=opt.transferHeight<0?540:opt.transferHeight;
@@ -1179,6 +1181,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     CaptureProducer producer(source,item,src,opt.base,chosenHeight,opt.dedupe);
     auto start=Clock::now(),last=start-10s,lastLog=start,lastReal=start;
     auto interval=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/opt.base));
+    // This thread mostly sleeps, but a late wake-up costs a whole refresh.
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
     int next=0;bool first=true;
     std::optional<Captured> latestCpu;unsigned cpuSuperseded=0;
     unsigned captured=0,presents=0,dropped=0,generated=0,duplicates=0,cuts=0,gpuCount=0,overBudget=0;
@@ -1308,7 +1312,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     unsigned deliveryFull=0;double deliveryPublishMs=0;unsigned deliveryPublished=0;
     auto narrow=[](std::wstring const& text){std::string out;for(wchar_t c:text)out+=c==L'\u00d7'?'x':c<128?static_cast<char>(c):'?';return out;};
     bool linkSampled=false;std::ofstream limitLog(beside_exe(L"mirage-limit-log.txt"),std::ios::out|std::ios::trunc);
-    if(limitLog.is_open())limitLog<<"Mirage 0.5.5-test3\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
+    if(limitLog.is_open())limitLog<<"Mirage 0.5.5-test4\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
         <<"\nmultiplier "<<opt.multiplier<<" pacing "<<opt.pacing<<" transfer "<<w<<"x"<<h<<" output "<<ow<<"x"<<oh<<" cap "<<opt.base
         <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<'\n';
     while(pump()&&IsWindow(src)&&!stop.stopped()){
@@ -1505,7 +1509,10 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 if(paused)cpuMotion->reset();
                 else{
                     auto motionStart=Clock::now();
-                    cpuVectors=cpuMotion->frame(frame->pixels.data(),int(w),int(h),eligible&&midpointCapacity)&&eligible&&midpointCapacity;
+                    cpuMotion->begin(frame->pixels.data(),int(w),int(h),eligible&&midpointCapacity);
+                    // Queued images keep their refresh slots while the pair is searched.
+                    while(!cpuMotion->ready()){if(delivery)delivery->tick();std::this_thread::sleep_for(300us);}
+                    cpuVectors=cpuMotion->result()&&eligible&&midpointCapacity;
                     if(cpuVectors){p->set_motion(*cpuMotion);p->block=16;cpuMotionMs+=ms(Clock::now()-motionStart);++cpuMotionCount;}
                 }
             }
@@ -1643,7 +1650,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             std::ostringstream limitLine;limitLine<<std::fixed<<std::setprecision(1)<<"LIMIT "<<limit_text(limit)
                 <<" | game="<<load.arrivals<<" new="<<load.distinct<<" generated="<<generated/seconds<<" out="<<load.presents<<"/"<<load.hz<<"Hz mode="<<load.multiplier
                 <<"x | copyMs="<<load.readbackMs<<" cpuMotionMs="<<(cpuMotionCount?cpuMotionMs/cpuMotionCount:0.0)<<" fgMsPerFrame="<<load.fgMs<<" frameTimeMs="<<load.cadenceMs<<" late="<<wasted
-                <<" delayMs="<<(realAccepted&&nativeMetrics?deliveryStats.realAge/realAccepted:-1.0)<<" gapP95Ms="<<deliveryStats.p95()<<" retries="<<deliveryStats.midRetries+deliveryStats.retries
+                <<" delayMs="<<(realAccepted&&nativeMetrics?deliveryStats.realAge/realAccepted:-1.0)<<" gapP95Ms="<<deliveryStats.p95()<<" retries="<<deliveryStats.midRetries+deliveryStats.retries<<" presentMs="<<avg(presentMs,attempts)<<"/"<<deliveryStats.maxPresentMs<<" loopGapMs="<<deliveryStats.maxPollGapMs
+                <<" refreshMs="<<std::setprecision(3)<<(delivery?delivery->refresh_ms():0.0)<<std::setprecision(1)
                 <<" skipped(old/queue/cut/same)="<<ageSkips<<'/'<<queueSkips<<'/'<<cuts<<'/'<<suppressed
                 <<" gpu%="<<ss.util<<"/"<<fs.util;cpuMotionMs=0;cpuMotionCount=0;
             std::cout<<limitLine.str()<<std::endl;
