@@ -1,5 +1,13 @@
 # SplitFrame Studio / Mirage v0.5.4 (display-delivery candidate)
 
+## v1 Beta 3 — Mirage shows over the game on one monitor
+
+- Explains the 30-32 displayed frames per second in the Beta 1 and Beta 2 ETW recordings. Mirage used an ordinary window on the game's monitor. In each recording's first second it displayed about 29 extra frames of its own; afterwards 0-2 per second. This is consistent with the focused game covering the window. The recordings do not contain window positions.
+- A live session on a one-monitor PC now covers the game automatically. `--preview-window` keeps the separate window. `LIMIT` lines start with `HIDDEN` when the game covers Mirage.
+- The cover window is layered so that clicks pass through to the game. It is excluded from screen capture, so screenshots and recordings show the game's own frames.
+- The performance panel is now called Stats panel in Studio, to separate it from the output mode.
+- Physical results for this build are pending.
+
 ## v1 Beta 2 — Display bridge
 
 - Physical ETW evidence from an RX 5700 XT driving the monitor and a GTX 570 generating: about 61 submissions per second, about 31 displayed. Earlier sections that quote submitted or accepted frames did not establish displayed frames.

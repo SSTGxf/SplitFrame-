@@ -342,6 +342,12 @@ constexpr bool limit_test(){
     return classify(LoadSample{})==Limit::NoFrames&&classify(load_case(30,30,60,1))==Limit::Off;
 }
 static_assert(limit_test());
+constexpr bool overlay_needed(bool overlay,bool fullscreen,bool previewWindow,int monitors){
+    return !overlay&&!fullscreen&&!previewWindow&&monitors==1;
+}
+static_assert(overlay_needed(false,false,false,1)&&!overlay_needed(false,false,false,2)&&!overlay_needed(false,false,true,1)&&!overlay_needed(false,true,false,1)&&!overlay_needed(true,false,false,1));
+constexpr bool mostly_covered(long long overlap,long long area){return area>0&&overlap*4>=area*3;}
+static_assert(mostly_covered(80,100)&&!mostly_covered(50,100)&&!mostly_covered(0,0));
 // Auto mode: once the game nearly fills the display there is nothing useful to add,
 // so generation steps aside and the game is shown directly. The gap between the two
 // thresholds and the hold times keep it from switching back and forth.

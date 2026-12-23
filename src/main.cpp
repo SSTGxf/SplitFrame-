@@ -678,7 +678,7 @@ static int self_test(Gpu const& s,Gpu const& f,UINT quality=0) {
 struct Options {
     bool list=false,test=false,warp=false,automatic=false,fullscreen=false,sameMonitor=false;
     int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720,pacing=1,multiplier=2,outputHeight=0,enhance=0;
-    bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
+    bool overlay=false,overlayAuto=false,previewWindow=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
     bool captureOnly=false,sameAdapterTest=false;
     bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false,showOptions=false,motionTest=false;
     int gpuPriority=1,cpuMotion=1,edgeMotion=1;bool sharedDelivery=false,queuedPresent=false,directPresent=false;
@@ -703,6 +703,7 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--pacing")o.pacing=integer();
         else if(a==L"--transfer-height")o.transferHeight=integer();
         else if(a==L"--overlay")o.overlay=true;
+        else if(a==L"--preview-window")o.previewWindow=true;
         else if(a==L"--hud")o.hud=true;
         else if(a==L"--fast-legacy"){o.fastLegacy=true;o.legacyPresent=true;}
         else if(a==L"--dedupe")o.dedupe=true;
@@ -795,7 +796,22 @@ static Options parse_with_file(int argc,wchar_t** argv){
         }
     }
     std::vector<wchar_t*> raw;for(auto& a:args)raw.push_back(a.data());
-    return parse(static_cast<int>(raw.size()),raw.data());
+    auto o=parse(static_cast<int>(raw.size()),raw.data());
+    // With one monitor the game covers an ordinary Mirage window as soon as it is
+    // focused, and the compositor then shows no generated frame. Cover the game instead.
+    if(live&&overlay_needed(o.overlay,o.fullscreen,o.previewWindow,GetSystemMetrics(SM_CMONITORS))){
+        o.overlay=o.overlayAuto=true;
+        std::cout<<"OUTPUT one monitor: showing Mirage over the game. --preview-window restores the separate window."<<std::endl;
+    }
+    return o;
+}
+// True when the game's own window sits above ours and hides most of it.
+static bool covered(HWND window,HWND game){
+    RECT mine{},r{},both{};
+    if(!GetWindowRect(window,&mine)||!GetWindowRect(game,&r)||!IntersectRect(&both,&r,&mine))return false;
+    if(!mostly_covered(int64_t(both.right-both.left)*(both.bottom-both.top),int64_t(mine.right-mine.left)*(mine.bottom-mine.top)))return false;
+    for(HWND w=GetWindow(window,GW_HWNDPREV);w;w=GetWindow(w,GW_HWNDPREV))if(w==game)return true;
+    return false;
 }
 struct Search { std::wstring query; std::vector<HWND> matches; };
 static BOOL CALLBACK find_window(HWND w,LPARAM l) {
@@ -864,10 +880,12 @@ static HWND preview(Options const& opt,Adapter const& a,HWND source,UINT w,UINT 
     cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     require(RegisterClassW(&cls)!=0,"RegisterClass failed.");
     DWORD style=(opt.fullscreen||opt.overlay)?WS_POPUP:(WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX);
-    DWORD ex=WS_EX_NOACTIVATE|(opt.overlay?(WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW):0);
+    DWORD ex=WS_EX_NOACTIVATE|(opt.overlay?(WS_EX_TOPMOST|WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW):0);
     HWND hwnd=CreateWindowExW(ex,cls.lpszClassName,L"SplitFrame Mirage - F12 to stop",style,
       rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,cls.hInstance,nullptr);
     require(hwnd!=nullptr,"Preview window creation failed.");
+    // Layered plus transparent is what lets clicks reach a game in another process.
+    if(opt.overlay)SetLayeredWindowAttributes(hwnd,0,255,LWA_ALPHA);
     if(opt.overlay&&!SetWindowDisplayAffinity(hwnd,0x11))
         std::cout<<"WARNING: output capture exclusion unavailable; verify overlay capture is not feeding back."<<std::endl;
     ShowWindow(hwnd,SW_SHOWNOACTIVATE);return hwnd;
@@ -1335,9 +1353,9 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     unsigned deliveryFull=0;double deliveryPublishMs=0;unsigned deliveryPublished=0;
     auto narrow=[](std::wstring const& text){std::string out;for(wchar_t c:text)out+=c==L'\u00d7'?'x':c<128?static_cast<char>(c):'?';return out;};
     bool linkSampled=false;std::ofstream limitLog(beside_exe(L"mirage-limit-log.txt"),std::ios::out|std::ios::trunc);
-    if(limitLog.is_open())limitLog<<"Mirage v1-beta2\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
+    if(limitLog.is_open())limitLog<<"Mirage v1-beta3\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
         <<"\nmultiplier "<<opt.multiplier<<" pacing "<<opt.pacing<<" transfer "<<w<<"x"<<h<<" output "<<ow<<"x"<<oh<<" cap "<<opt.base
-        <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<" edge-motion "<<opt.edgeMotion<<" display-bridge "<<bridge<<" flip "<<flipModel<<" waitable "<<(capacity.h!=nullptr)<<" background-throttle "<<(unthrottled?"off":"unknown")<<'\n';
+        <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<" edge-motion "<<opt.edgeMotion<<" over-game "<<(opt.overlay?(opt.overlayAuto?"auto":"yes"):"NO")<<" display-bridge "<<bridge<<" flip "<<flipModel<<" waitable "<<(capacity.h!=nullptr)<<" background-throttle "<<(unthrottled?"off":"unknown")<<'\n';
     while(pump()&&IsWindow(src)&&!stop.stopped()){
         if(delivery)delivery->check_failure();
         auto now=Clock::now();
@@ -1689,7 +1707,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             load.multiplier=paused||autoGate.off?1u:delivery?(opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier)):(opt.multiplier==1?1u:2u);
             load.generated=generated;load.wasted=wasted;
             auto limit=classify(load);
-            std::ostringstream limitLine;limitLine<<std::fixed<<std::setprecision(1)<<"LIMIT "<<(autoGate.off?"AUTO OFF: the game already nearly fills the display":limit_text(limit))
+            const bool hiddenBehind=!opt.overlay&&covered(dest,src);
+            std::ostringstream limitLine;limitLine<<std::fixed<<std::setprecision(1)<<"LIMIT "<<(hiddenBehind?"HIDDEN: the game covers Mirage, so generated frames are not visible":autoGate.off?"AUTO OFF: the game already nearly fills the display":limit_text(limit))
                 <<" | game="<<load.arrivals<<" new="<<load.distinct<<" generated="<<generated/seconds<<" sent="<<load.presents<<" SHOWN="<<(deliveryStats.shownKnown?deliveryStats.shown/seconds:-1.0)<<"/"<<load.hz<<"Hz mode="<<load.multiplier
                 <<"x | copyMs="<<load.readbackMs<<" cpuMotionMs="<<(cpuMotionCount?cpuMotionMs/cpuMotionCount:0.0)<<" fgMsPerFrame="<<load.fgMs<<" frameTimeMs="<<load.cadenceMs<<" late="<<wasted
                 <<" delayMs="<<(realAccepted&&nativeMetrics?deliveryStats.realAge/realAccepted:-1.0)<<" gapP95Ms="<<deliveryStats.p95()<<" retries="<<deliveryStats.midRetries+deliveryStats.retries<<" presentMs="<<avg(presentMs,attempts)<<"/"<<deliveryStats.maxPresentMs<<" loopGapMs="<<deliveryStats.maxPollGapMs
