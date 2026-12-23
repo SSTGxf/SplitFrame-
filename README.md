@@ -1,5 +1,11 @@
 # SplitFrame Studio / Mirage v0.5.4 (display-delivery candidate)
 
+## v1 Beta 1 — Auto mode and delay near the refresh rate
+
+- Studio's Auto multiplier (`--multiplier 0`) now turns generation off and shows the game directly once it holds 80% of the refresh rate for 1.5 seconds, and back on at 70%. Between those it uses 2x or 3x within the refresh budget. It applies to the overlay output only. Capture keeps running at transfer resolution to measure the game.
+- Fixes a queue that never drained when the game ran at 45-55 FPS on a 60 Hz display. Real frames were spaced wider than their source period. Emulated 50 FPS input went from 51.4 to 60.0 displayed per second and from 94 to 45 ms mean delay.
+- Physical results for this build are pending.
+
 ## v0.5.5-test5 — Edge-aware frames and lower delay
 
 - Generated pixels near moving edges choose between their own motion block and three neighbours. Uniform areas skip the work. `--edge-motion 0` disables it. In the bundled synthetic scene, mean squared error fell from 107 to 31.

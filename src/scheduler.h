@@ -179,7 +179,7 @@ struct SourceTimeline{
     int64_t clock=0,delay=0,tail=0,decay=32;bool active=false;
     constexpr void reset(){auto keep=decay;*this=SourceTimeline{};decay=keep;}
     // Returns the due time of the first image in this packet.
-    constexpr int64_t anchor(int64_t capture,int64_t now,int64_t cadence,int64_t refresh){
+    constexpr int64_t anchor(int64_t capture,int64_t now,int64_t cadence,int64_t refresh,int64_t offset=0){
         if(cadence<1000)cadence=1000;
         int64_t error=capture-(clock+cadence);
         // Capture is quantized to desktop composition: 30 FPS on 59.8 Hz periodically
@@ -187,8 +187,14 @@ struct SourceTimeline{
         if(!active||error>cadence||error<-cadence){clock=capture;delay=now-capture;active=true;}
         else clock+=cadence+error/12;
         int64_t need=now-clock;
+        // Waiting for a queue slot also makes a frame look late. Without a bound that
+        // feeds back: more delay, a fuller queue, later frames. Cap it near one period.
+        int64_t most=cadence+refresh/2;if(need>most)need=most;
+        if(delay>most)delay=most;
         if(need>delay)delay=need;else delay-=(delay-need)/decay;
-        int64_t at=clock+delay,floor=tail+refresh/2;
+        // The offset belongs inside the floor. Adding it afterwards spaces lone real
+        // frames wider than their source period, and the queue never drains.
+        int64_t at=clock+delay+offset,floor=tail+refresh/2;if(at<now)at=now;
         return tail&&at<floor?floor:at;
     }
 };
@@ -212,6 +218,13 @@ constexpr bool timeline_test(){
     return due>=20004000&&due<=20004001;
 }
 static_assert(timeline_test());
+constexpr bool timeline_drain_test(){
+    // 50 FPS real frames with an established phase offset must keep a 20 ms spacing.
+    SourceTimeline t;int64_t due=0,capture=0;
+    for(int i=0;i<200;++i){capture=1000000+i*20000;due=t.anchor(capture,capture+5000,20000,16667,15000);t.tail=due;}
+    return due-capture<=22000;
+}
+static_assert(timeline_drain_test());
 // One submission per desktop refresh, in the part of the interval that is safely
 // after the previous composition and before the next one.
 constexpr bool refresh_slot_open(int64_t now,int64_t vblank,int64_t period,int64_t lastSubmit){
@@ -329,3 +342,30 @@ constexpr bool limit_test(){
     return classify(LoadSample{})==Limit::NoFrames&&classify(load_case(30,30,60,1))==Limit::Off;
 }
 static_assert(limit_test());
+// Auto mode: once the game nearly fills the display there is nothing useful to add,
+// so generation steps aside and the game is shown directly. The gap between the two
+// thresholds and the hold times keep it from switching back and forth.
+struct AutoGate{
+    bool off=false;int64_t since=0;
+    constexpr void reset(){off=false;since=0;}
+    // Returns true when the state changed. Times are in microseconds.
+    constexpr bool update(double periodMs,unsigned samples,unsigned hz,int64_t now){
+        if(!hz||samples<8||periodMs<=0){since=0;return false;}
+        double fps=1000.0/periodMs;
+        bool wants=off?fps<=0.70*hz:fps>=0.80*hz;
+        if(!wants){since=0;return false;}
+        if(!since){since=now;return false;}
+        if(now-since<(off?750000:1500000))return false;
+        off=!off;since=0;return true;
+    }
+};
+constexpr bool auto_gate_test(){
+    AutoGate g;int64_t t=1000000;auto run=[&](double fps,int64_t ms){int changes=0;for(int64_t i=0;i<ms;i+=10){t+=10000;changes+=g.update(1000/fps,20,60,t);}return changes;};
+    if(run(30,3000)||g.off)return false;            // 30 FPS keeps generating
+    if(run(55,1000)||g.off)return false;            // a short burst is ignored
+    if(run(30,100)||run(55,1600)!=1||!g.off)return false;
+    if(run(45,5000)||!g.off)return false;           // between thresholds nothing changes
+    if(run(38,500)||run(38,400)!=1||g.off)return false;
+    return !run(45,5000)&&!g.off;
+}
+static_assert(auto_gate_test());

@@ -542,10 +542,9 @@ public:
             // Phases follow source time; VSync resolves slots shorter than a refresh.
             int64_t step=std::max<int64_t>(half*2/count,nativeRefreshUs*9/10);
             auto stamp=[](Clock::time_point t){return std::chrono::duration_cast<us>(t.time_since_epoch()).count();};
-            auto anchorUs=timeline.anchor(stamp(capture),stamp(now),half*2,nativeRefreshUs);
+            auto anchorUs=timeline.anchor(stamp(capture),stamp(now),half*2,nativeRefreshUs,count==1?timelineOffset:0);
             auto anchor=Clock::time_point(std::chrono::duration_cast<Clock::duration>(us(anchorUs)));
-            // Real frames keep a constant offset from source time whatever the phase count.
-            if(count==1)anchor+=us(timelineOffset);
+            // A lone real frame keeps the offset it would have after generated phases.
             auto tail=anchor+us(step*(count-1));
             if(count>1)timelineOffset=step*(count-1);else if(half*2<=nativeRefreshUs*11/10)timelineOffset=0;
             timeline.tail=stamp(tail);

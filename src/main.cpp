@@ -758,6 +758,7 @@ static Options parse(int argc,wchar_t** argv) {
     // shared worker, so live sessions opt out explicitly instead of opting in.
     bool live=o.hwnd||!o.title.empty()||o.automatic;
     if(live&&!o.serialDelivery&&!o.sharedDelivery)o.fermiNative=true;
+    if(live&&o.multiplier==0)o.base=60; // auto has to see the real game rate
     if(o.sharedDelivery)o.fermiNative=false;
     if(o.multiplier==4&&!o.fermiNative&&!o.benchmark){
         o.multiplier=3;std::cout<<"MODE 4x needs Fermi Native; using 3x."<<std::endl;
@@ -1101,7 +1102,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     GraphicsCaptureItem item{nullptr};
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
-    std::cout<<"BUILD 0.5.5-test5 (edge-aware frames, lower delay, refresh-aligned delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
+    std::cout<<"BUILD v1-beta1 (auto mode, edge-aware frames, lower delay, refresh-aligned delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
     if(opt.gpuPriority){raise_priority(source,"source");raise_priority(fg,"fg");}
     else std::cout<<"GPU PRIORITY off"<<std::endl;
     int chosenHeight=opt.transferHeight<0?540:opt.transferHeight;
@@ -1305,7 +1306,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         ++presents;if(!midpoint)++realAccepted;return true;
     };
     std::cout<<"Capture "<<w<<"x"<<h<<" cap "<<opt.base<<" FPS; dedicated source worker. F12 stops."<<std::endl;
-    RefreshBudget phaseBudget;
+    RefreshBudget phaseBudget;AutoGate autoGate;const bool autoMode=opt.multiplier==0&&opt.overlay&&delivery;
     std::unique_ptr<CpuMotion> cpuMotion;if(opt.cpuMotion&&opt.multiplier!=1)cpuMotion=std::make_unique<CpuMotion>();
     double cpuMotionMs=0;unsigned cpuMotionCount=0;
     DistinctCadence distinct;
@@ -1322,7 +1323,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     unsigned deliveryFull=0;double deliveryPublishMs=0;unsigned deliveryPublished=0;
     auto narrow=[](std::wstring const& text){std::string out;for(wchar_t c:text)out+=c==L'\u00d7'?'x':c<128?static_cast<char>(c):'?';return out;};
     bool linkSampled=false;std::ofstream limitLog(beside_exe(L"mirage-limit-log.txt"),std::ios::out|std::ios::trunc);
-    if(limitLog.is_open())limitLog<<"Mirage 0.5.5-test5\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
+    if(limitLog.is_open())limitLog<<"Mirage v1-beta1\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
         <<"\nmultiplier "<<opt.multiplier<<" pacing "<<opt.pacing<<" transfer "<<w<<"x"<<h<<" output "<<ow<<"x"<<oh<<" cap "<<opt.base
         <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<" edge-motion "<<opt.edgeMotion<<" background-throttle "<<(unthrottled?"off":"unknown")<<'\n';
     while(pump()&&IsWindow(src)&&!stop.stopped()){
@@ -1364,12 +1365,12 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                     if(latestCpu){producer.recycle(std::move(latestCpu->pixels));latestCpu.reset();}
                     first=true;next=0;historyCount=0;prior.clear();
                     if(!priorPixels.empty())producer.recycle(std::move(priorPixels));priorPixels.clear();
-                    ShowWindow(dest,SW_HIDE);hud.hide();
+                    ShowWindow(dest,SW_HIDE);hud.hide();autoGate.reset();distinct={};changedAt={};
                 }
                 std::this_thread::sleep_for(15ms);lastReal=now;continue;
             }
             if(hiddenForFocus){hiddenForFocus=false;producer.set_suspended(false);if(delivery)delivery->set_visible(true);std::cout<<"GAME FOCUSED: Mirage resumed."<<std::endl;}
-            if(now-trackAt>=100ms||!IsWindowVisible(dest)){
+            if(!autoGate.off&&(now-trackAt>=100ms||!IsWindowVisible(dest))){
                 RECT r{};GetWindowRect(src,&r);
                 if(!EqualRect(&r,&lastOverlay)||!IsWindowVisible(dest))SetWindowPos(dest,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_SHOWWINDOW);
                 lastOverlay=r;trackAt=now;
@@ -1407,7 +1408,26 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
         unsigned requested=opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier);
         int deliverySlot=-1;
         std::optional<Captured> frame;
-        if(delivery){
+        if(autoMode&&!paused&&autoGate.update(distinct.period,distinct.samples,delivery->refresh_hz(),std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count())){
+            std::cout<<"AUTO "<<(autoGate.off?"off: the game already nearly fills the display":"on: generating frames")<<" (game "<<1000.0/distinct.period<<" FPS)"<<std::endl;
+            if(latestCpu){producer.recycle(std::move(latestCpu->pixels));latestCpu.reset();}
+            first=true;next=0;historyCount=0;phaseBudget={};if(cpuMotion)cpuMotion->reset();
+            prior.clear();if(!priorPixels.empty())producer.recycle(std::move(priorPixels));priorPixels.clear();
+            delivery->set_visible(!autoGate.off);
+            if(autoGate.off)ShowWindow(dest,SW_HIDE); // tracking shows it again when generation resumes
+        }
+        if(autoGate.off){
+            // Keep measuring distinct game frames, but show the game itself.
+            if(auto fresh=producer.take()){
+                lastReal=now;
+                if(prior==fresh->fingerprint&&priorPixels==fresh->pixels){producer.recycle(std::move(fresh->pixels));++suppressed;}
+                else{
+                    observeChange(*fresh);prior=std::move(fresh->fingerprint);
+                    if(!priorPixels.empty())producer.recycle(std::move(priorPixels));
+                    priorPixels=std::move(fresh->pixels);
+                }
+            }
+        }else if(delivery){
             if(auto fresh=producer.take()){
                 // Check the pending packet first. A repeated capture must not replace
                 // its timestamp or use an upload, reservation or presentation slot.
@@ -1654,10 +1674,10 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             load.readbackMs=captured?readbackMs/captured:0;load.cadenceMs=cadence;load.presents=presents/seconds;
             load.fgMs=gpuCount&&captured?gpuMs/gpuCount*fgAttempts/captured:0;
             load.cap=static_cast<unsigned>(opt.base);load.hz=delivery?delivery->refresh_hz():60u;load.ringFull=full;
-            load.multiplier=paused?1u:delivery?(opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier)):(opt.multiplier==1?1u:2u);
+            load.multiplier=paused||autoGate.off?1u:delivery?(opt.multiplier==0?work.multiplier:static_cast<unsigned>(opt.multiplier)):(opt.multiplier==1?1u:2u);
             load.generated=generated;load.wasted=wasted;
             auto limit=classify(load);
-            std::ostringstream limitLine;limitLine<<std::fixed<<std::setprecision(1)<<"LIMIT "<<limit_text(limit)
+            std::ostringstream limitLine;limitLine<<std::fixed<<std::setprecision(1)<<"LIMIT "<<(autoGate.off?"AUTO OFF: the game already nearly fills the display":limit_text(limit))
                 <<" | game="<<load.arrivals<<" new="<<load.distinct<<" generated="<<generated/seconds<<" out="<<load.presents<<"/"<<load.hz<<"Hz mode="<<load.multiplier
                 <<"x | copyMs="<<load.readbackMs<<" cpuMotionMs="<<(cpuMotionCount?cpuMotionMs/cpuMotionCount:0.0)<<" fgMsPerFrame="<<load.fgMs<<" frameTimeMs="<<load.cadenceMs<<" late="<<wasted
                 <<" delayMs="<<(realAccepted&&nativeMetrics?deliveryStats.realAge/realAccepted:-1.0)<<" gapP95Ms="<<deliveryStats.p95()<<" retries="<<deliveryStats.midRetries+deliveryStats.retries<<" presentMs="<<avg(presentMs,attempts)<<"/"<<deliveryStats.maxPresentMs<<" loopGapMs="<<deliveryStats.maxPollGapMs
