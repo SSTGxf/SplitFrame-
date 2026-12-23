@@ -5,7 +5,7 @@
 #include <random>
 #include <thread>
 using namespace zero::geometry;
-// A small room seen from the origin with the projection lighting.h assumes.
+// A cellDepth room seen from the origin with the projection lighting.h assumes.
 struct Room {
     rt::World world;std::vector<V> colors;
     void quad(V a,V b,V c,V d,V color){int m=int(colors.size());colors.push_back(color);world.triangle(a,b,c,m);world.triangle(a,c,d,m);}
@@ -28,14 +28,14 @@ int main(int argc,char** argv) try {
     }
     GpuQuery source(fermi);DepthLight fx(source.device);
     {   // 1. Every ray must agree with ZERO's BVH over the same depth mesh.
-        const UINT w=256,h=160;fx.size(w,h);std::vector<float> small(w*h);rt::World mesh;std::vector<V> p(w*h);
-        for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++){float a=z[size_t((2*y+1)*H/(2*h))*W+(2*x+1)*W/(2*w)];small[y*w+x]=a>0&&a<1?std::min(a,1-a):0;if(small[y*w+x]>0)p[y*w+x]=V{(2*x+1.f-w)*.78f/w,(float(h)-2*y-1)*.78f/w,1}*(.1f/(.0001f+.9999f*small[y*w+x]));}
+        const UINT w=256,h=160;fx.size(w,h);std::vector<float> cellDepth(w*h);rt::World mesh;std::vector<V> p(w*h);
+        for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++){float a=z[size_t((2*y+1)*H/(2*h))*W+(2*x+1)*W/(2*w)];cellDepth[y*w+x]=a>0&&a<1?std::min(a,1-a):0;if(cellDepth[y*w+x]>0)p[y*w+x]=V{(2*x+1.f-w)*.78f/w,(float(h)-2*y-1)*.78f/w,1}*(.1f/(.0001f+.9999f*cellDepth[y*w+x]));}
         auto face=[&](int a,int b,int c){float lo=std::min({p[a].z,p[b].z,p[c].z});if(lo>0&&std::max({p[a].z,p[b].z,p[c].z})<lo*1.2f)mesh.triangle(p[a],p[b],p[c],a);};
         for(UINT y=0;y+1<h;y++)for(UINT x=0;x+1<w;x++){int i=y*w+x;face(i,i+1,i+w);face(i+w+1,i+w,i+1);}
         mesh.build(0,int(mesh.tris.size()));
         struct TestRay{V o;float reach;V d;float pad;};std::vector<TestRay> rays;std::mt19937 rng(570);std::uniform_real_distribution<float> u(-1,1);
         while(rays.size()<40000){int i=int(rng()%p.size());if(!p[i].z)continue;V d=rt::unit({u(rng),u(rng),u(rng)});V o=p[i]*(.55f+.44f*std::abs(u(rng)));rays.push_back({o,200*o.z,d,0});}
-        fx.ctx->UpdateSubresource(fx.upDepth.Get(),0,nullptr,small.data(),w*4,0);fx.build();
+        fx.ctx->UpdateSubresource(fx.upDepth.Get(),0,nullptr,cellDepth.data(),w*4,0);fx.build();
         auto input=source.upload(rays);D3D11_BUFFER_DESC b{};b.ByteWidth=UINT(rays.size()*4);b.BindFlags=D3D11_BIND_UNORDERED_ACCESS;b.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;b.StructureByteStride=4;
         ComPtr<ID3D11Buffer> out;require(fx.dev->CreateBuffer(&b,nullptr,&out));ComPtr<ID3D11UnorderedAccessView> uav;require(fx.dev->CreateUnorderedAccessView(out.Get(),nullptr,&uav));
         fx.ctx->CSSetShaderResources(7,1,input.GetAddressOf());fx.pass(fx.csProbe.Get(),UINT((rays.size()+63)/64),1,{uav.Get()},0,nullptr,nullptr,UINT(rays.size()));
