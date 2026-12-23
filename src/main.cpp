@@ -681,7 +681,7 @@ struct Options {
     bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
     bool captureOnly=false,sameAdapterTest=false;
     bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false,showOptions=false,motionTest=false;
-    int gpuPriority=1,cpuMotion=1,edgeMotion=1;bool sharedDelivery=false,queuedPresent=false;
+    int gpuPriority=1,cpuMotion=1,edgeMotion=1;bool sharedDelivery=false,queuedPresent=false,directPresent=false;
     int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent,tracePath;
@@ -720,6 +720,7 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--native-test")o.nativeTest=true;
         else if(a==L"--gpu-priority")o.gpuPriority=integer();
         else if(a==L"--shared-delivery")o.sharedDelivery=true;
+        else if(a==L"--direct-present")o.directPresent=true;
         else if(a==L"--queued-present")o.queuedPresent=true;
         else if(a==L"--edge-motion")o.edgeMotion=integer();
         else if(a==L"--cpu-motion")o.cpuMotion=integer();
@@ -1102,7 +1103,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     GraphicsCaptureItem item{nullptr};
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
-    std::cout<<"BUILD v1-beta1 (auto mode, edge-aware frames, lower delay, refresh-aligned delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
+    std::cout<<"BUILD v1-beta2 (display bridge, auto mode, edge-aware frames, lower delay, refresh-aligned delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
     if(opt.gpuPriority){raise_priority(source,"source");raise_priority(fg,"fg");}
     else std::cout<<"GPU PRIORITY off"<<std::endl;
     int chosenHeight=opt.transferHeight<0?540:opt.transferHeight;
@@ -1147,7 +1148,18 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     }
     if(!delivery){ow=w;oh=h;if(opt.multiplier>=3||opt.multiplier==0||opt.outputHeight||opt.enhance)std::cout<<"DELIVERY: serial fallback limited to 2x/Off and unprocessed output."<<std::endl;}
     std::cout<<"MODE requested="<<opt.multiplier<<" transfer="<<w<<"x"<<h<<" output="<<ow<<"x"<<oh<<" enhancement="<<opt.enhance<<std::endl;
-    Gpu const& outputGpu=delivery?delivery->output_gpu():fg;
+    // Present on the GPU that owns the monitor whenever that is not the FG GPU.
+    Gpu monitorGpu;
+    if(delivery&&delivery->is_native()&&!opt.directPresent){
+        for(auto const& candidate:adapters())for(auto const& out:outputs(candidate))if(out.Monitor==outputMonitor&&!monitorGpu.dev&&
+            (candidate.desc.AdapterLuid.LowPart!=a.desc.AdapterLuid.LowPart||candidate.desc.AdapterLuid.HighPart!=a.desc.AdapterLuid.HighPart)){
+            monitorGpu=make_gpu(candidate.ptr.get(),false);if(opt.gpuPriority)raise_priority(monitorGpu,"display");
+            delivery->bridge_to(monitorGpu);
+            std::wcout<<L"DISPLAY BRIDGE: frames are carried to "<<candidate.desc.Description<<L" and presented there."<<std::endl;
+        }
+    }
+    const bool bridge=bool(monitorGpu.dev);
+    Gpu const& outputGpu=bridge?monitorGpu:delivery?delivery->output_gpu():fg;
     auto dxgi=outputGpu.dev.as<IDXGIDevice>();com_ptr<IDXGIAdapter> adapter;
     check_hresult(dxgi->GetAdapter(adapter.put()));com_ptr<IDXGIFactory> fact;
     check_hresult(adapter->GetParent(__uuidof(IDXGIFactory),fact.put_void()));
@@ -1157,8 +1169,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     com_ptr<IDXGISwapChain> swap;
     com_ptr<IDXGIFactory2> factory2;
     UINT swapFlags=0;
-    if(!opt.legacyPresent&&SUCCEEDED(fact->QueryInterface(__uuidof(IDXGIFactory2),factory2.put_void()))){
-        DXGI_SWAP_CHAIN_DESC1 f{};f.Width=ow;f.Height=oh;f.Format=d.BufferDesc.Format;f.SampleDesc.Count=1;f.BufferUsage=d.BufferUsage;f.BufferCount=2;f.Scaling=DXGI_SCALING_STRETCH;f.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;f.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+    if((bridge||!opt.legacyPresent)&&SUCCEEDED(fact->QueryInterface(__uuidof(IDXGIFactory2),factory2.put_void()))){
+        DXGI_SWAP_CHAIN_DESC1 f{};f.Width=ow;f.Height=oh;f.Format=d.BufferDesc.Format;f.SampleDesc.Count=1;f.BufferUsage=d.BufferUsage;f.BufferCount=bridge?3:2;f.Scaling=DXGI_SCALING_STRETCH;f.SwapEffect=bridge?DXGI_SWAP_EFFECT_FLIP_DISCARD:DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;f.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
         com_ptr<IDXGISwapChain1> flip;
         f.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         HRESULT hr=factory2->CreateSwapChainForHwnd(outputGpu.dev.get(),dest,&f,nullptr,nullptr,flip.put());
@@ -1169,9 +1181,9 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     if(!swap)check_hresult(fact->CreateSwapChain(outputGpu.dev.get(),&d,swap.put()));
     if(swapFlags){
         auto sc2=swap.try_as<IDXGISwapChain2>();
-        if(sc2&&SUCCEEDED(sc2->SetMaximumFrameLatency(1)))capacity.h=sc2->GetFrameLatencyWaitableObject();
+        if(sc2&&SUCCEEDED(sc2->SetMaximumFrameLatency(bridge&&opt.pacing!=0?2:1)))capacity.h=sc2->GetFrameLatencyWaitableObject();
     }
-    std::cout<<(flipModel?"PRESENT flip-sequential":"PRESENT legacy-discard")<<" waitable="<<(capacity.h?"yes":"no")<<std::endl;
+    std::cout<<(flipModel?(bridge?"PRESENT flip-discard on display GPU":"PRESENT flip-sequential"):"PRESENT legacy-discard")<<" waitable="<<(capacity.h?"yes":"no")<<std::endl;
     auto dxgiDev=outputGpu.dev.as<IDXGIDevice1>();
     if(!swapFlags)dxgiDev->SetMaximumFrameLatency(opt.legacyPresent&&!(delivery&&delivery->is_native()&&opt.pacing==0)?2:1);
     bool forceBlocking=opt.blockingPresent;
@@ -1323,9 +1335,9 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     unsigned deliveryFull=0;double deliveryPublishMs=0;unsigned deliveryPublished=0;
     auto narrow=[](std::wstring const& text){std::string out;for(wchar_t c:text)out+=c==L'\u00d7'?'x':c<128?static_cast<char>(c):'?';return out;};
     bool linkSampled=false;std::ofstream limitLog(beside_exe(L"mirage-limit-log.txt"),std::ios::out|std::ios::trunc);
-    if(limitLog.is_open())limitLog<<"Mirage v1-beta1\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
+    if(limitLog.is_open())limitLog<<"Mirage v1-beta2\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
         <<"\nmultiplier "<<opt.multiplier<<" pacing "<<opt.pacing<<" transfer "<<w<<"x"<<h<<" output "<<ow<<"x"<<oh<<" cap "<<opt.base
-        <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<" edge-motion "<<opt.edgeMotion<<" background-throttle "<<(unthrottled?"off":"unknown")<<'\n';
+        <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<" edge-motion "<<opt.edgeMotion<<" display-bridge "<<bridge<<" flip "<<flipModel<<" waitable "<<(capacity.h!=nullptr)<<" background-throttle "<<(unthrottled?"off":"unknown")<<'\n';
     while(pump()&&IsWindow(src)&&!stop.stopped()){
         if(delivery)delivery->check_failure();
         auto now=Clock::now();
@@ -1678,9 +1690,10 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             load.generated=generated;load.wasted=wasted;
             auto limit=classify(load);
             std::ostringstream limitLine;limitLine<<std::fixed<<std::setprecision(1)<<"LIMIT "<<(autoGate.off?"AUTO OFF: the game already nearly fills the display":limit_text(limit))
-                <<" | game="<<load.arrivals<<" new="<<load.distinct<<" generated="<<generated/seconds<<" out="<<load.presents<<"/"<<load.hz<<"Hz mode="<<load.multiplier
+                <<" | game="<<load.arrivals<<" new="<<load.distinct<<" generated="<<generated/seconds<<" sent="<<load.presents<<" SHOWN="<<(deliveryStats.shownKnown?deliveryStats.shown/seconds:-1.0)<<"/"<<load.hz<<"Hz mode="<<load.multiplier
                 <<"x | copyMs="<<load.readbackMs<<" cpuMotionMs="<<(cpuMotionCount?cpuMotionMs/cpuMotionCount:0.0)<<" fgMsPerFrame="<<load.fgMs<<" frameTimeMs="<<load.cadenceMs<<" late="<<wasted
                 <<" delayMs="<<(realAccepted&&nativeMetrics?deliveryStats.realAge/realAccepted:-1.0)<<" gapP95Ms="<<deliveryStats.p95()<<" retries="<<deliveryStats.midRetries+deliveryStats.retries<<" presentMs="<<avg(presentMs,attempts)<<"/"<<deliveryStats.maxPresentMs<<" loopGapMs="<<deliveryStats.maxPollGapMs
+                <<" bridgeMs="<<(deliveryStats.bridged?deliveryStats.bridgeMs/deliveryStats.bridged:-1.0)<<"/"<<deliveryStats.maxBridgeMs
                 <<" refreshMs="<<std::setprecision(3)<<(delivery?delivery->refresh_ms():0.0)<<std::setprecision(1)
                 <<" skipped(old/queue/cut/same)="<<ageSkips<<'/'<<queueSkips<<'/'<<cuts<<'/'<<suppressed
                 <<" gpu%="<<ss.util<<"/"<<fs.util;cpuMotionMs=0;cpuMotionCount=0;

@@ -15,7 +15,7 @@ static VBlank compositor_vblank(){
 }
 struct DeliveryStats {
     unsigned accepted=0,midpoints=0,real=0,rejected=0,attempts=0,abandoned=0,realRejected=0,retries=0,stale=0,pairs=0,gpuWaits=0,capacitySkips=0,midRetries=0,bufferStalls=0;
-    double maxPresentMs=0,maxPollGapMs=0,maxFenceAgeMs=0;unsigned shedPairs=0,deadlineMisses=0,failedPhases=0;
+    double maxPresentMs=0,bridgeMs=0,maxBridgeMs=0;unsigned bridged=0,shown=0;bool shownKnown=false;double maxPollGapMs=0,maxFenceAgeMs=0;unsigned shedPairs=0,deadlineMisses=0,failedPhases=0;
     std::vector<double> intervals;
     double realAge=0;unsigned realDueMisses=0;
     double productionMs=0;unsigned productionSamples=0,watchdogFlushes=0;
@@ -109,6 +109,9 @@ class FrameDelivery {
         Clock::time_point productionAt{};
         Clock::time_point capture{},published{},due{},deadline{};
         int64_t step=0;
+        // Host bridge to the adapter that owns the monitor.
+        com_ptr<ID3D11Texture2D> staging,shown;UINT bw=0,bh=0;bool copying=false,ready=false;
+        Clock::time_point copyAt{};
     };
     // Three packets of the largest multiplier; sized once in the constructor.
     std::vector<NativeImage> nativeImages;
@@ -116,6 +119,37 @@ class FrameDelivery {
     bool native=false,nativeBlocking=false;
     Clock::time_point nativeLastAccepted=Clock::now()-1s,nativeMonitorCheck{},nativeBlockedAt{};
     SourceTimeline timeline;
+    // When the monitor hangs off another GPU, carry finished images across ourselves
+    // and present on that GPU. Leaving it to the compositor displayed about half of them.
+    Gpu display;bool bridged=false,capacityHeld=false;UINT lastShownCount=0;bool shownSeen=false;
+    void bridge_begin(NativeImage& i){
+        if(!bridged)return;
+        if(!i.staging||i.bw!=i.buffer.w||i.bh!=i.buffer.h){
+            i.bw=i.buffer.w;i.bh=i.buffer.h;i.staging=nullptr;i.shown=nullptr;
+            i.staging=texture(fg,i.bw,i.bh,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
+            i.shown=texture(display,i.bw,i.bh,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_SHADER_RESOURCE);
+        }
+        fg.ctx->CopyResource(i.staging.get(),i.buffer.image.get());i.copying=true;i.ready=false;i.copyAt=Clock::now();
+    }
+    void bridge_poll(){
+        if(!bridged)return;
+        bool sent=false;
+        for(auto& i:nativeImages)if(i.state==2&&i.copying){
+            D3D11_MAPPED_SUBRESOURCE map{};auto hr=fg.ctx->Map(i.staging.get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&map);
+            if(hr==DXGI_ERROR_WAS_STILL_DRAWING)continue;
+            check_hresult(hr);
+            display.ctx->UpdateSubresource(i.shown.get(),0,nullptr,map.pData,map.RowPitch,0);fg.ctx->Unmap(i.staging.get(),0);
+            i.copying=false;i.ready=true;sent=true;
+            auto took=ms(Clock::now()-i.copyAt);stats.bridgeMs+=took;++stats.bridged;stats.maxBridgeMs=std::max(stats.maxBridgeMs,took);
+        }
+        if(sent)display.ctx->Flush();
+        // Flip-model statistics advance when a frame really reaches a refresh.
+        DXGI_FRAME_STATISTICS f{};
+        if(swap&&SUCCEEDED(swap->GetFrameStatistics(&f))){
+            if(shownSeen&&f.PresentCount!=lastShownCount)++stats.shown;
+            lastShownCount=f.PresentCount;shownSeen=true;stats.shownKnown=true;
+        }
+    }
     VBlank vblank;Clock::time_point vblankCheck{};int64_t lastSubmit=0;
     unsigned queuedReals()const{return opt.pacing==0?2u:3u;}
     int64_t nativeRefreshUs=16667,timelineOffset=0;
@@ -163,7 +197,7 @@ class FrameDelivery {
         for(auto& i:nativeImages)if(i.state==2){if(i.phase)++stats.stale;else ++stats.abandoned;native_retire(i);}
     }
     void native_tick(){
-        native_poll();auto now=Clock::now();
+        native_poll();bridge_poll();auto now=Clock::now();
         if(now>=nativeMonitorCheck){
             DXGI_SWAP_CHAIN_DESC desc{};if(SUCCEEDED(swap->GetDesc(&desc))){
                 MONITORINFOEXW info{};info.cbSize=sizeof(info);DEVMODEW mode{};mode.dmSize=sizeof(mode);
@@ -173,7 +207,7 @@ class FrameDelivery {
             }
             nativeMonitorCheck=now+1s;
         }
-        if(now>=vblankCheck){vblank=(opt.vsync&&!opt.fastLegacy&&!opt.queuedPresent)?vblankSource():VBlank{};vblankCheck=now+200ms;}
+        if(now>=vblankCheck){vblank=(opt.vsync&&!opt.fastLegacy&&!opt.queuedPresent&&!bridged)?vblankSource():VBlank{};vblankCheck=now+200ms;}
         if(!visible){native_clear();return;}
         NativeImage* selected=nullptr;
         for(auto& i:nativeImages)if(i.state==2&&(!selected||i.source<selected->source||(i.source==selected->source&&native_order(i.phase)<native_order(selected->phase))))selected=&i;
@@ -206,17 +240,21 @@ class FrameDelivery {
             if(real&&newer&&now>=i.deadline){++stats.abandoned;native_retire(i);}
             return;
         }
-        bool ready=!capacity||WaitForSingleObject(capacity,0)==WAIT_OBJECT_0;
+        if(bridged&&!i.ready){if(real&&newer&&now>=i.deadline){++stats.abandoned;native_retire(i);}return;}
+        // A waitable signal is one present credit. Keep it if nothing is submitted.
+        if(capacity&&!capacityHeld)capacityHeld=WaitForSingleObject(capacity,0)==WAIT_OBJECT_0;
+        bool ready=!capacity||capacityHeld;
         if(!ready&&now<i.deadline)return;
         if(!ready&&!real){++stats.capacitySkips;native_retire(i);return;}
         if(i.buffer.w!=swapW||i.buffer.h!=swapH){
-            fg.ctx->ClearState();check_hresult(swap->ResizeBuffers(0,i.buffer.w,i.buffer.h,DXGI_FORMAT_UNKNOWN,flags));swapW=i.buffer.w;swapH=i.buffer.h;
+            (bridged?display:fg).ctx->ClearState();check_hresult(swap->ResizeBuffers(0,i.buffer.w,i.buffer.h,DXGI_FORMAT_UNKNOWN,flags));swapW=i.buffer.w;swapH=i.buffer.h;
         }
         auto copyStart=Clock::now();
-        {com_ptr<ID3D11Texture2D> back;check_hresult(swap->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()));fg.ctx->CopyResource(back.get(),i.buffer.image.get());}
+        {com_ptr<ID3D11Texture2D> back;check_hresult(swap->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()));
+            if(bridged)display.ctx->CopyResource(back.get(),i.shown.get());else fg.ctx->CopyResource(back.get(),i.buffer.image.get());}
         // The event tracks the texture copy, not the entire packet or a subsequent Present.
         // Real retries re-copy the image and keep it queued until accepted/abandoned.
-        i.buffer.submit(fg);
+        if(!bridged)i.buffer.submit(fg);
         stats.copyMs+=ms(Clock::now()-copyStart);
         auto before=Clock::now();auto qb=qpc();++stats.attempts;
         presentStarted=monotonic_us();
@@ -227,6 +265,7 @@ class FrameDelivery {
         if(!nativeBlocking&&(hr==DXGI_ERROR_INVALID_CALL||hr==DXGI_ERROR_UNSUPPORTED||hr==E_INVALIDARG)){nativeBlocking=true;std::cout<<"FERMI NATIVE: driver requires blocking Present."<<std::endl;}
         else if(FAILED(hr)&&hr!=DXGI_ERROR_WAS_STILL_DRAWING)check_hresult(hr);
         if(hr==S_OK){
+            capacityHeld=false;
             auto returned=Clock::now();
             lastSubmit=std::chrono::duration_cast<std::chrono::microseconds>(before.time_since_epoch()).count();
             if(lastReturn!=Clock::time_point{}&&stats.intervals.size()<4096)
@@ -416,6 +455,8 @@ class FrameDelivery {
 public:
     VBlank (*vblankSource)()=compositor_vblank;
     bool composed()const{return vblank.period>0;}
+    void bridge_to(Gpu other){require(native,"The display bridge needs native delivery.");display=std::move(other);bridged=true;}
+    bool is_bridged()const{return bridged;}
     double refresh_ms()const{return vblank.period/1000.0;}
     FrameDelivery(Gpu const& producer,Gpu consumer,Options const& o,UINT w,UINT h):fg(producer),output(std::move(consumer)),opt(o),swapW(w),swapH(h){
         atlasPlanes=multiplier_planes(o.multiplier);
@@ -555,6 +596,7 @@ public:
                 if(reservation[plane]<0){require(!id,"Missing reserved phase.");continue;}
                 auto& img=nativeImages[reservation[plane]];
                 if(!id){img.state=0;continue;}
+                img.copying=img.ready=false;
                 require(!img.productionPending&&!img.buffer.pending,"Native image reused before GPU retirement.");img.phase=real?0:plane+1;img.source=source;img.id=id;img.epoch=epoch.load();img.repeat=repeat;img.marker=marker;img.retries=0;
                 img.capture=capture;img.published=now;img.step=step;
                 img.due=real?tail:anchor+us(step*plane);
@@ -562,6 +604,7 @@ public:
                 img.deadline=real?tail+slack:img.due+us(vblank.period>0?nativeRefreshUs*5/4:opt.pacing==0?nativeRefreshUs/2:nativeRefreshUs*3/4);
                 // Production is measured independently. The immediate context guarantees
                 // write -> backbuffer copy ordering without waiting for this event on CPU.
+                bridge_begin(img); // before the fence, so retirement covers this reader
                 fg.ctx->End(img.productionFence.get());img.productionAt=Clock::now();img.productionPending=true;img.state=2;
             }
             reservation.fill(-1);flush_native();++stats.pairs;stats.ageMs+=ms(now-capture);return;
@@ -638,6 +681,32 @@ public:
         require(nativeCount()==0,"Native queue cleanup timed out.");
         std::cout<<"FERMI NATIVE TEST: three independent phases, payloads, query retirement and queue bound verified.\n";return 0;
     }
+    // Payloads must survive the trip to a second device, for real and generated planes.
+    int test_bridge(){
+        require(native&&bridged&&atlasPlanes==3,"Bridge diagnostic requires a bridged 3x pool.");
+        constexpr UINT w=70,h=34; // forces a padded row pitch
+        auto input=texture(fg,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0);auto read=texture(display,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
+        std::vector<uint8_t> pixels(size_t(w)*h*4);
+        auto value=[](unsigned round,UINT plane,size_t at){return static_cast<uint8_t>(round*31+plane*67+at*13);};
+        for(unsigned round=0;round<4;++round){
+            int slot=reserve();require(slot>=0&&prepare(slot,w,h),"Bridge reservation failed.");
+            for(UINT plane=0;plane<3;++plane){for(size_t k=0;k<pixels.size();++k)pixels[k]=value(round,plane,k);fg.ctx->UpdateSubresource(input.get(),0,nullptr,pixels.data(),w*4,0);copy_image(slot,input.get(),plane);}
+            auto a=allocate_id(),b=allocate_id();publish(slot,round+1,a,b,false,false,16667,Clock::now());
+            auto until=Clock::now()+10s;auto waiting=[&]{for(auto& i:nativeImages)if(i.state==2&&!i.ready)return true;return false;};
+            while(waiting()&&Clock::now()<until){native_poll();bridge_poll();std::this_thread::sleep_for(1ms);}
+            require(!waiting(),"Bridge copy timed out.");unsigned checked=0;
+            for(auto& i:nativeImages)if(i.state==2){
+                display.ctx->CopyResource(read.get(),i.shown.get());D3D11_MAPPED_SUBRESOURCE m{};check_hresult(display.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));
+                bool match=true;UINT plane=i.phase?i.phase-1:2;
+                for(UINT y=0;y<h;++y)for(UINT x=0;x<w*4;++x)if(static_cast<const uint8_t*>(m.pData)[size_t(y)*m.RowPitch+x]!=value(round,plane,size_t(y)*w*4+x))match=false;
+                display.ctx->Unmap(read.get(),0);require(match,"Bridge payload mismatch.");native_retire(i);++checked;
+            }
+            require(checked==3,"Bridge lost a phase.");
+            until=Clock::now()+10s;while(nativeCount()&&Clock::now()<until){native_poll();std::this_thread::sleep_for(1ms);}
+            require(!nativeCount(),"Bridge pool failed to drain.");
+        }
+        std::cout<<"DISPLAY BRIDGE TEST: real and generated payloads verified on a second device.\n";return 0;
+    }
     // 4x: four ordered payloads per packet, two full packets queued at once, clean drain.
     int test_native_quad(){
         require(native&&atlasPlanes==4&&nativeImages.size()==16,"Native quad diagnostic requires 4x.");
@@ -694,6 +763,7 @@ public:
 static int native_test(Gpu const& g){
     Options o;o.fermiNative=true;o.multiplier=3;
     {FrameDelivery delivery(g,g,o,64,32);delivery.test_native_pool();}
+    {FrameDelivery delivery(g,g,o,70,34);delivery.bridge_to(make_gpu(nullptr,true));delivery.test_bridge();}
     o.multiplier=4;FrameDelivery quad(g,g,o,64,32);return quad.test_native_quad();
 }
 static int delivery_test(Gpu const& producer,Gpu const& output){

@@ -1,5 +1,12 @@
 # SplitFrame Studio / Mirage v0.5.4 (display-delivery candidate)
 
+## v1 Beta 2 — Display bridge
+
+- Physical ETW evidence from an RX 5700 XT driving the monitor and a GTX 570 generating: about 61 submissions per second, about 31 displayed. Earlier sections that quote submitted or accepted frames did not establish displayed frames.
+- When the monitor belongs to another GPU, finished images are now read back, uploaded to that GPU and presented there through a flip-model swap chain with VSync and a waitable frame-latency object. `--direct-present` restores presentation from the FG GPU.
+- `LIMIT` lines separate `sent` from `SHOWN`. `SHOWN` counts advances of DXGI flip statistics and is -1 when unavailable. Use Verify displayed FPS for independent ETW evidence.
+- Bridge payloads are tested on a second WARP device. The waitable flip path and physical display results are pending.
+
 ## v1 Beta 1 — Auto mode and delay near the refresh rate
 
 - Studio's Auto multiplier (`--multiplier 0`) now turns generation off and shows the game directly once it holds 80% of the refresh rate for 1.5 seconds, and back on at 70%. Between those it uses 2x or 3x within the refresh budget. It applies to the overlay output only. Capture keeps running at transfer resolution to measure the game.
