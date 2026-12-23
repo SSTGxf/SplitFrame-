@@ -15,7 +15,7 @@ static VBlank compositor_vblank(){
 }
 struct DeliveryStats {
     unsigned accepted=0,midpoints=0,real=0,rejected=0,attempts=0,abandoned=0,realRejected=0,retries=0,stale=0,pairs=0,gpuWaits=0,capacitySkips=0,midRetries=0,bufferStalls=0;
-    double maxPresentMs=0,bridgeMs=0,maxBridgeMs=0;unsigned bridged=0,shown=0;bool shownKnown=false;double maxPollGapMs=0,maxFenceAgeMs=0;unsigned shedPairs=0,deadlineMisses=0,failedPhases=0;
+    double maxPresentMs=0,bridgeMs=0,maxBridgeMs=0;unsigned bridged=0,shown=0;uint64_t linkBytes=0;bool shownKnown=false;double maxPollGapMs=0,maxFenceAgeMs=0;unsigned shedPairs=0,deadlineMisses=0,failedPhases=0;
     std::vector<double> intervals;
     double realAge=0;unsigned realDueMisses=0;
     double productionMs=0;unsigned productionSamples=0,watchdogFlushes=0;
@@ -110,7 +110,7 @@ class FrameDelivery {
         Clock::time_point capture{},published{},due{},deadline{};
         int64_t step=0;
         // Host bridge to the adapter that owns the monitor.
-        com_ptr<ID3D11Texture2D> staging,shown;UINT bw=0,bh=0;bool copying=false,ready=false;
+        com_ptr<ID3D11Texture2D> staging,shown;UINT bw=0,bh=0,sw=0,sh=0;bool copying=false,ready=false,direct=false;
         Clock::time_point copyAt{};
     };
     // Three packets of the largest multiplier; sized once in the constructor.
@@ -122,12 +122,18 @@ class FrameDelivery {
     // When the monitor hangs off another GPU, carry finished images across ourselves
     // and present on that GPU. Leaving it to the compositor displayed about half of them.
     Gpu display;bool bridged=false,capacityHeld=false;UINT lastShownCount=0;bool shownSeen=false;
+    // Real frames start in system memory, so they skip the generating GPU and its link.
+    com_ptr<ID3D11Texture2D> realInput;UINT realW=0,realH=0;std::unique_ptr<PostProcessor> displayPost;
+    void ensure_shown(NativeImage& i,UINT w,UINT h){
+        if(i.shown&&i.sw==w&&i.sh==h)return;
+        i.shown=nullptr;i.shown=texture(display,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS);i.sw=w;i.sh=h;
+    }
     void bridge_begin(NativeImage& i){
         if(!bridged)return;
+        ensure_shown(i,i.buffer.w,i.buffer.h);
         if(!i.staging||i.bw!=i.buffer.w||i.bh!=i.buffer.h){
-            i.bw=i.buffer.w;i.bh=i.buffer.h;i.staging=nullptr;i.shown=nullptr;
+            i.bw=i.buffer.w;i.bh=i.buffer.h;i.staging=nullptr;
             i.staging=texture(fg,i.bw,i.bh,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
-            i.shown=texture(display,i.bw,i.bh,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_SHADER_RESOURCE);
         }
         fg.ctx->CopyResource(i.staging.get(),i.buffer.image.get());i.copying=true;i.ready=false;i.copyAt=Clock::now();
     }
@@ -140,7 +146,7 @@ class FrameDelivery {
             check_hresult(hr);
             display.ctx->UpdateSubresource(i.shown.get(),0,nullptr,map.pData,map.RowPitch,0);fg.ctx->Unmap(i.staging.get(),0);
             i.copying=false;i.ready=true;sent=true;
-            auto took=ms(Clock::now()-i.copyAt);stats.bridgeMs+=took;++stats.bridged;stats.maxBridgeMs=std::max(stats.maxBridgeMs,took);
+            auto took=ms(Clock::now()-i.copyAt);stats.bridgeMs+=took;++stats.bridged;stats.linkBytes+=uint64_t(i.bw)*i.bh*4;stats.maxBridgeMs=std::max(stats.maxBridgeMs,took);
         }
         if(sent)display.ctx->Flush();
         // Flip-model statistics advance when a frame really reaches a refresh.
@@ -576,6 +582,17 @@ public:
         auto& s=slots[i];require(s.locked&&plane<s.shared.planes,"Output slot or plane invalid.");
         fg.ctx->CopySubresourceRegion(s.shared.write.get(),0,0,plane*s.shared.h,0,image,0,nullptr);
     }
+    // Put the real image on the display GPU without crossing the generating GPU's link.
+    // The same scaling and sharpening keeps it identical in treatment to generated images.
+    bool real_direct(const uint8_t* bgra,UINT w,UINT h,UINT ow,UINT oh,bool sharpen){
+        if(!native||!bridged||reservation[atlasPlanes-1]<0)return false;
+        auto& i=nativeImages[reservation[atlasPlanes-1]];
+        if(!realInput||realW!=w||realH!=h){realInput=nullptr;realInput=texture(display,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,D3D11_BIND_SHADER_RESOURCE);realW=w;realH=h;}
+        if(!displayPost)displayPost=std::make_unique<PostProcessor>(display);
+        ensure_shown(i,ow,oh);display.ctx->UpdateSubresource(realInput.get(),0,nullptr,bgra,w*4,0);
+        auto write=uav(display,i.shown.get());displayPost->apply(realInput.get(),ow,oh,sharpen,i.shown.get(),write.get());
+        display.ctx->Flush();i.direct=true;return true;
+    }
     void publish(int i,uint64_t source,uint64_t midpoint,uint64_t second,bool repeat,bool marker,int64_t half,Clock::time_point capture,uint64_t third=0){
         if(native){
             auto now=Clock::now();unsigned count=1+(midpoint?1:0)+(second?1:0)+(third?1:0);
@@ -596,7 +613,7 @@ public:
                 if(reservation[plane]<0){require(!id,"Missing reserved phase.");continue;}
                 auto& img=nativeImages[reservation[plane]];
                 if(!id){img.state=0;continue;}
-                img.copying=img.ready=false;
+                const bool direct=img.direct;img.direct=false;img.copying=false;img.ready=direct;
                 require(!img.productionPending&&!img.buffer.pending,"Native image reused before GPU retirement.");img.phase=real?0:plane+1;img.source=source;img.id=id;img.epoch=epoch.load();img.repeat=repeat;img.marker=marker;img.retries=0;
                 img.capture=capture;img.published=now;img.step=step;
                 img.due=real?tail:anchor+us(step*plane);
@@ -604,7 +621,7 @@ public:
                 img.deadline=real?tail+slack:img.due+us(vblank.period>0?nativeRefreshUs*5/4:opt.pacing==0?nativeRefreshUs/2:nativeRefreshUs*3/4);
                 // Production is measured independently. The immediate context guarantees
                 // write -> backbuffer copy ordering without waiting for this event on CPU.
-                bridge_begin(img); // before the fence, so retirement covers this reader
+                if(!direct)bridge_begin(img); // before the fence, so retirement covers this reader
                 fg.ctx->End(img.productionFence.get());img.productionAt=Clock::now();img.productionPending=true;img.state=2;
             }
             reservation.fill(-1);flush_native();++stats.pairs;stats.ageMs+=ms(now-capture);return;
@@ -707,6 +724,33 @@ public:
         }
         std::cout<<"DISPLAY BRIDGE TEST: real and generated payloads verified on a second device.\n";return 0;
     }
+    // A direct real image must match one that went through the generating GPU, byte for byte.
+    int test_real_direct(){
+        constexpr UINT w=70,h=34;std::vector<uint8_t> bgra(size_t(w)*h*4);
+        for(size_t k=0;k<bgra.size();++k)bgra[k]=k%4==3?255:static_cast<uint8_t>(k*37+k/280*11);
+        auto input=texture(fg,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,D3D11_BIND_SHADER_RESOURCE);fg.ctx->UpdateSubresource(input.get(),0,nullptr,bgra.data(),w*4,0);
+        PostProcessor post(fg);
+        for(int pass=0;pass<4;++pass){
+            const bool sharpen=pass&1;const UINT ow=pass<2?w:105,oh=pass<2?h:51;std::vector<uint8_t> got[2];
+            for(int direct=0;direct<2;++direct){
+                int slot=reserve(1,true);require(slot>=0&&prepare(slot,ow,oh),"Direct reservation failed.");
+                if(direct)require(real_direct(bgra.data(),w,h,ow,oh,sharpen),"Direct real image was refused.");
+                else{auto target=direct_target(atlasPlanes-1);post.apply(input.get(),ow,oh,sharpen,target->image.get(),target->write.get());}
+                auto linkBefore=stats.linkBytes;publish(slot,uint64_t(pass*2+direct+1),0,0,false,false,16667,Clock::now());
+                NativeImage* image=nullptr;for(auto& i:nativeImages)if(i.state==2)image=&i;require(image!=nullptr,"Direct image missing.");
+                auto until=Clock::now()+10s;while(!image->ready&&Clock::now()<until){native_poll();bridge_poll();std::this_thread::sleep_for(1ms);}
+                require(image->ready&&(stats.linkBytes==linkBefore)==(direct==1),"Real image used the wrong path.");
+                auto read=texture(display,ow,oh,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);display.ctx->CopyResource(read.get(),image->shown.get());
+                D3D11_MAPPED_SUBRESOURCE m{};check_hresult(display.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));
+                for(UINT y=0;y<oh;++y){auto row=static_cast<const uint8_t*>(m.pData)+size_t(y)*m.RowPitch;got[direct].insert(got[direct].end(),row,row+ow*4);}
+                display.ctx->Unmap(read.get(),0);
+                if(direct&&pass==0)for(size_t k=0;k<bgra.size();k+=4)require(got[1][k]==bgra[k+2]&&got[1][k+1]==bgra[k+1]&&got[1][k+2]==bgra[k],"Direct real colors changed.");
+                native_retire(*image);until=Clock::now()+10s;while(nativeCount()&&Clock::now()<until){native_poll();std::this_thread::sleep_for(1ms);}require(!nativeCount(),"Direct image failed to drain.");
+            }
+            require(got[0]==got[1],"Direct real image differs from the round trip.");
+        }
+        std::cout<<"DIRECT REAL TEST: identical to the round trip at native size, scaled and sharpened, with no link traffic.\n";return 0;
+    }
     // 4x: four ordered payloads per packet, two full packets queued at once, clean drain.
     int test_native_quad(){
         require(native&&atlasPlanes==4&&nativeImages.size()==16,"Native quad diagnostic requires 4x.");
@@ -763,7 +807,7 @@ public:
 static int native_test(Gpu const& g){
     Options o;o.fermiNative=true;o.multiplier=3;
     {FrameDelivery delivery(g,g,o,64,32);delivery.test_native_pool();}
-    {FrameDelivery delivery(g,g,o,70,34);delivery.bridge_to(make_gpu(nullptr,true));delivery.test_bridge();}
+    {FrameDelivery delivery(g,g,o,70,34);delivery.bridge_to(make_gpu(nullptr,true));delivery.test_bridge();delivery.test_real_direct();}
     o.multiplier=4;FrameDelivery quad(g,g,o,64,32);return quad.test_native_quad();
 }
 static int delivery_test(Gpu const& producer,Gpu const& output){

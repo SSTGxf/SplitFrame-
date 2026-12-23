@@ -1,5 +1,11 @@
 # SplitFrame Studio / Mirage v0.5.4 (display-delivery candidate)
 
+## v1 Beta 5 — Less traffic on the second GPU's link
+
+- With the display bridge, real frames now go from system memory straight to the display GPU. They used to be uploaded to the generating GPU, copied back and uploaded again. At 2x this halves the data returned over the generating GPU's PCIe link. Generated frames are unchanged. `--real-via-fg` restores the old route.
+- `LIMIT` lines add `link570MBs=in/out`, the frame data sent to and returned from the generating GPU per second.
+- A test checks that both routes give byte-identical images at native size, scaled and sharpened. Physical results are pending.
+
 ## v1 Beta 4 — Fast camera turns
 
 - Fixes shredded in-between frames during fast turns. Motion search reached 96 pixels between two game frames; a recorded Prey flick moves the picture 220 to 420 pixels at 1728x1080. In dark scenes the false matches also passed the error check.

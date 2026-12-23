@@ -681,7 +681,7 @@ struct Options {
     bool overlay=false,overlayAuto=false,previewWindow=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
     bool captureOnly=false,sameAdapterTest=false;
     bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false,showOptions=false,motionTest=false;
-    int gpuPriority=1,cpuMotion=1,edgeMotion=1;bool sharedDelivery=false,queuedPresent=false,directPresent=false;
+    int gpuPriority=1,cpuMotion=1,edgeMotion=1;bool sharedDelivery=false,queuedPresent=false,directPresent=false,realViaFg=false;
     int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent,tracePath;
@@ -703,6 +703,7 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--pacing")o.pacing=integer();
         else if(a==L"--transfer-height")o.transferHeight=integer();
         else if(a==L"--overlay")o.overlay=true;
+        else if(a==L"--real-via-fg")o.realViaFg=true;
         else if(a==L"--preview-window")o.previewWindow=true;
         else if(a==L"--hud")o.hud=true;
         else if(a==L"--fast-legacy"){o.fastLegacy=true;o.legacyPresent=true;}
@@ -1121,7 +1122,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     GraphicsCaptureItem item{nullptr};
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
-    std::cout<<"BUILD v1-beta4 (camera-aware motion, over-game output, display bridge, auto mode, edge-aware frames, lower delay, refresh-aligned delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
+    std::cout<<"BUILD v1-beta5 (real frames skip the FG link, camera-aware motion, over-game output, display bridge, auto mode, edge-aware frames, lower delay, refresh-aligned delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
     if(opt.gpuPriority){raise_priority(source,"source");raise_priority(fg,"fg");}
     else std::cout<<"GPU PRIORITY off"<<std::endl;
     int chosenHeight=opt.transferHeight<0?540:opt.transferHeight;
@@ -1353,7 +1354,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     unsigned deliveryFull=0;double deliveryPublishMs=0;unsigned deliveryPublished=0;
     auto narrow=[](std::wstring const& text){std::string out;for(wchar_t c:text)out+=c==L'\u00d7'?'x':c<128?static_cast<char>(c):'?';return out;};
     bool linkSampled=false;std::ofstream limitLog(beside_exe(L"mirage-limit-log.txt"),std::ios::out|std::ios::trunc);
-    if(limitLog.is_open())limitLog<<"Mirage v1-beta4\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
+    if(limitLog.is_open())limitLog<<"Mirage v1-beta5\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
         <<"\nmultiplier "<<opt.multiplier<<" pacing "<<opt.pacing<<" transfer "<<w<<"x"<<h<<" output "<<ow<<"x"<<oh<<" cap "<<opt.base
         <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<" edge-motion "<<opt.edgeMotion<<" over-game "<<(opt.overlay?(opt.overlayAuto?"auto":"yes"):"NO")<<" display-bridge "<<bridge<<" flip "<<flipModel<<" waitable "<<(capacity.h!=nullptr)<<" background-throttle "<<(unthrottled?"off":"unknown")<<'\n';
     while(pump()&&IsWindow(src)&&!stop.stopped()){
@@ -1629,10 +1630,12 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto hold=midpointAccepted?std::max<int64_t>(0,halfUs-spent):0;
             auto budget=static_cast<int64_t>(std::clamp(cadence*1000.0,25000.0,100000.0));
             if(delivery){
-                auto realTarget=direct(delivery->planes()-1);
-                auto realStart=Clock::now();p->generate(next,next,false,marker?(repeat?3u:1u):0u,0,false,-1,realTarget?realTarget->write.get():nullptr);
+                auto realStart=Clock::now();
+                const bool skipLink=delivery->is_bridged()&&!marker&&!opt.realViaFg&&delivery->real_direct(frame->pixels.data(),w,h,ow,oh,extra);
+                auto realTarget=skipLink?nullptr:direct(delivery->planes()-1);
+                if(!skipLink)p->generate(next,next,false,marker?(repeat?3u:1u):0u,0,false,-1,realTarget?realTarget->write.get():nullptr);
                 realCpuMs+=ms(Clock::now()-realStart);++realDispatches;
-                if(!realTarget)finishPhase(delivery->planes()-1);
+                if(!skipLink&&!realTarget)finishPhase(delivery->planes()-1);
                 auto publishStart=Clock::now();
                 delivery->publish(deliverySlot,sourceId,midpointId,secondId,repeat,marker,halfUs,frame->sourceAt,thirdId);
                 deliveryPublishMs+=ms(Clock::now()-publishStart);++deliveryPublished;
@@ -1713,6 +1716,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 <<"x | copyMs="<<load.readbackMs<<" cpuMotionMs="<<(cpuMotionCount?cpuMotionMs/cpuMotionCount:0.0)<<" fgMsPerFrame="<<load.fgMs<<" frameTimeMs="<<load.cadenceMs<<" late="<<wasted
                 <<" delayMs="<<(realAccepted&&nativeMetrics?deliveryStats.realAge/realAccepted:-1.0)<<" gapP95Ms="<<deliveryStats.p95()<<" retries="<<deliveryStats.midRetries+deliveryStats.retries<<" presentMs="<<avg(presentMs,attempts)<<"/"<<deliveryStats.maxPresentMs<<" loopGapMs="<<deliveryStats.maxPollGapMs
                 <<" bridgeMs="<<(deliveryStats.bridged?deliveryStats.bridgeMs/deliveryStats.bridged:-1.0)<<"/"<<deliveryStats.maxBridgeMs
+                <<" link570MBs="<<bytes/seconds/1e6<<"/"<<double(deliveryStats.linkBytes)/seconds/1e6
                 <<" refreshMs="<<std::setprecision(3)<<(delivery?delivery->refresh_ms():0.0)<<std::setprecision(1)
                 <<" skipped(old/queue/cut/same)="<<ageSkips<<'/'<<queueSkips<<'/'<<cuts<<'/'<<suppressed
                 <<" unmatched="<<(cpuMotion?cpuMotion->unmatched:0u)<<" gpu%="<<ss.util<<"/"<<fs.util;if(cpuMotion)cpuMotion->unmatched=0;cpuMotionMs=0;cpuMotionCount=0;
