@@ -680,7 +680,7 @@ struct Options {
     bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
     bool captureOnly=false,sameAdapterTest=false;
     bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false,showOptions=false,motionTest=false;
-    int gpuPriority=1,cpuMotion=1;
+    int gpuPriority=1,cpuMotion=1;bool sharedDelivery=false;
     int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent,tracePath;
@@ -718,6 +718,7 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--fermi-cache")o.fermiCache=true;
         else if(a==L"--native-test")o.nativeTest=true;
         else if(a==L"--gpu-priority")o.gpuPriority=integer();
+        else if(a==L"--shared-delivery")o.sharedDelivery=true;
         else if(a==L"--cpu-motion")o.cpuMotion=integer();
         else if(a==L"--motion-test")o.motionTest=true;
         else if(a==L"--show-options")o.showOptions=true;
@@ -750,6 +751,11 @@ static Options parse(int argc,wchar_t** argv) {
     require(!o.warp||o.test||o.benchmark||o.scaleTest||o.fabricBenchmark||o.outputBufferTest||o.postTest||o.nativeTest||o.motionTest,"WARP is diagnostic only.");
     require(!(o.fermiNative&&o.serialDelivery),"Choose Fermi Native or serial compatibility, not both.");
     require(o.title.empty()||!o.automatic,"Choose --window or --auto, not both.");
+    // Native delivery is the tested pacing path. Studio profiles default to the older
+    // shared worker, so live sessions opt out explicitly instead of opting in.
+    bool live=o.hwnd||!o.title.empty()||o.automatic;
+    if(live&&!o.serialDelivery&&!o.sharedDelivery)o.fermiNative=true;
+    if(o.sharedDelivery)o.fermiNative=false;
     if(o.multiplier==4&&!o.fermiNative&&!o.benchmark){
         o.multiplier=3;std::cout<<"MODE 4x needs Fermi Native; using 3x."<<std::endl;
     }
@@ -1092,7 +1098,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     GraphicsCaptureItem item{nullptr};
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
-    std::cout<<"BUILD 0.5.5-test2 (CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
+    std::cout<<"BUILD 0.5.5-test3 (paced delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
     if(opt.gpuPriority){raise_priority(source,"source");raise_priority(fg,"fg");}
     else std::cout<<"GPU PRIORITY off"<<std::endl;
     int chosenHeight=opt.transferHeight<0?540:opt.transferHeight;
@@ -1163,7 +1169,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     }
     std::cout<<(flipModel?"PRESENT flip-sequential":"PRESENT legacy-discard")<<" waitable="<<(capacity.h?"yes":"no")<<std::endl;
     auto dxgiDev=outputGpu.dev.as<IDXGIDevice1>();
-    if(!swapFlags)dxgiDev->SetMaximumFrameLatency(opt.legacyPresent?2:1);
+    if(!swapFlags)dxgiDev->SetMaximumFrameLatency(opt.legacyPresent&&!(delivery&&delivery->is_native()&&opt.pacing==0)?2:1);
     bool forceBlocking=opt.blockingPresent;
     std::cout<<"SCHEDULER paced-real-retry syncInterval="<<(opt.vsync&&!opt.fastLegacy?1:0)<<" blocking="<<(forceBlocking?"yes":"no")<<std::endl;
     check_hresult(fact->MakeWindowAssociation(dest,DXGI_MWA_NO_ALT_ENTER));
@@ -1302,7 +1308,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     unsigned deliveryFull=0;double deliveryPublishMs=0;unsigned deliveryPublished=0;
     auto narrow=[](std::wstring const& text){std::string out;for(wchar_t c:text)out+=c==L'\u00d7'?'x':c<128?static_cast<char>(c):'?';return out;};
     bool linkSampled=false;std::ofstream limitLog(beside_exe(L"mirage-limit-log.txt"),std::ios::out|std::ios::trunc);
-    if(limitLog.is_open())limitLog<<"Mirage 0.5.5-test2\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
+    if(limitLog.is_open())limitLog<<"Mirage 0.5.5-test3\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
         <<"\nmultiplier "<<opt.multiplier<<" pacing "<<opt.pacing<<" transfer "<<w<<"x"<<h<<" output "<<ow<<"x"<<oh<<" cap "<<opt.base
         <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<'\n';
     while(pump()&&IsWindow(src)&&!stop.stopped()){
@@ -1637,6 +1643,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             std::ostringstream limitLine;limitLine<<std::fixed<<std::setprecision(1)<<"LIMIT "<<limit_text(limit)
                 <<" | game="<<load.arrivals<<" new="<<load.distinct<<" generated="<<generated/seconds<<" out="<<load.presents<<"/"<<load.hz<<"Hz mode="<<load.multiplier
                 <<"x | copyMs="<<load.readbackMs<<" cpuMotionMs="<<(cpuMotionCount?cpuMotionMs/cpuMotionCount:0.0)<<" fgMsPerFrame="<<load.fgMs<<" frameTimeMs="<<load.cadenceMs<<" late="<<wasted
+                <<" delayMs="<<(realAccepted&&nativeMetrics?deliveryStats.realAge/realAccepted:-1.0)<<" gapP95Ms="<<deliveryStats.p95()<<" retries="<<deliveryStats.midRetries+deliveryStats.retries
                 <<" skipped(old/queue/cut/same)="<<ageSkips<<'/'<<queueSkips<<'/'<<cuts<<'/'<<suppressed
                 <<" gpu%="<<ss.util<<"/"<<fs.util;cpuMotionMs=0;cpuMotionCount=0;
             std::cout<<limitLine.str()<<std::endl;

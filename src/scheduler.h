@@ -141,7 +141,9 @@ struct RefreshBudget {
         if(slots>=1.06)saturated=false;
         if(ceiling<=1||congested||saturated){remainder=0;return 1;}
         double extra=slots-1.0;
-        if(extra>=ceiling-1){remainder=0;return ceiling;}
+        // Cadence estimates wobble around exact ratios such as 30 into 60 Hz.
+        // The display queue absorbs a few percent; do not shed a phase for it.
+        if(extra>=ceiling-1-0.05){remainder=0;return ceiling;}
         remainder+=extra;
         unsigned n=static_cast<unsigned>(remainder+0.000001);
         remainder=remainder>n?remainder-n:0;
@@ -171,21 +173,48 @@ constexpr bool phase_expired(int64_t lateUs,int64_t stepUs,bool newer){
 static_assert(!phase_expired(9000,16000,true)&&phase_expired(16000,16000,true));
 static_assert(!phase_expired(16000,16000,false)&&phase_expired(24000,16000,false));
 
-// Rebase after a drained queue. Never carry time debt into an independent packet.
-constexpr int64_t native_anchor_us(int64_t now,int64_t next,bool queued){
-    return queued&&next>now?next:now;
-}
+// Presentation timeline for native delivery. Source times are smoothed and shown
+// after a small adaptive delay, so arrival jitter does not become motion judder.
+struct SourceTimeline{
+    int64_t clock=0,delay=0,tail=0;bool active=false;
+    constexpr void reset(){*this=SourceTimeline{};}
+    // Returns the due time of the first image in this packet.
+    constexpr int64_t anchor(int64_t capture,int64_t now,int64_t cadence,int64_t refresh){
+        int64_t error=capture-(clock+cadence);
+        if(!active||error>cadence/2||error<-cadence/2){clock=capture;delay=now-capture;active=true;}
+        else clock+=cadence+error/8;
+        int64_t need=now-clock;
+        if(need>delay)delay=need;else delay-=(delay-need)/48;
+        int64_t at=clock+delay,floor=tail+refresh/2;
+        return tail&&at<floor?floor:at;
+    }
+};
+// VSync paces output. Software spacing only prevents two images in one instant and
+// must stay well below a refresh, or timer overhead caps output under the monitor rate.
 constexpr int64_t native_spacing_us(int64_t refresh,bool sync){
-    return sync?(refresh>1000?refresh-1000:1000):1000;
+    return sync?(refresh>2000?refresh/2:1000):1000;
 }
+constexpr bool timeline_test(){
+    SourceTimeline t;int64_t last=0;
+    // 30 FPS with +-3 ms alternating jitter: due intervals settle to the cadence.
+    for(int i=0;i<200;++i){
+        int64_t capture=1000000+i*33333+(i%2?3000:-3000);
+        auto due=t.anchor(capture,capture+4000,33333,16667);
+        if(due<capture+3999)return false;
+        if(i>100&&(due-last<32000||due-last>34700))return false;
+        last=due;t.tail=due+16667;
+    }
+    // A stall rebases instead of replaying lost time.
+    auto due=t.anchor(20000000,20004000,33333,16667);
+    return due>=20004000&&due<=20004001;
+}
+static_assert(timeline_test());
 constexpr bool native_recovery_test(){
     for(int64_t stall=25000;stall<=200000;stall*=2){
-        auto now=1000000+stall;
-        if(native_anchor_us(now,now+50000,false)!=now)return false;
-        if(native_anchor_us(now,now+50000,true)!=now+50000)return false;
-        if(native_anchor_us(now,1000000,true)!=now)return false;
+        auto now=1000000+stall;SourceTimeline t;t.anchor(900000,900000,33333,16667);t.anchor(933333,933333,33333,16667);
+        if(t.anchor(now+100000,now+100000,33333,16667)!=now+100000)return false;
     }
-    return native_spacing_us(16667,true)==15667;
+    return native_spacing_us(16667,true)==8333;
 }
 static_assert(native_recovery_test());
 // Generated phases precede their associated real image; chronological source IDs win.

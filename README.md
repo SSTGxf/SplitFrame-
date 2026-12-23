@@ -1,5 +1,13 @@
 # SplitFrame Studio / Mirage v0.5.4 (display-delivery candidate)
 
+## v0.5.5-test3 — Output pacing
+
+- Fixes output capped near 54 FPS on a 60 Hz display. Software spacing waited a full refresh after each Present returned, so timer overhead alone kept it below the refresh rate. VSync now paces output and full-queue presents are retried until their deadline.
+- Generated phases are no longer shed when the source cadence wobbles around an exact ratio such as 30 into 60.
+- Frames are scheduled from smoothed source time plus a small adaptive delay instead of arrival time.
+- In an emulated 59.95 Hz chain with 30 FPS input and 2 ms of jitter, displayed output rose from 52.1 to 60.0 per second and generated frames from 22.0 to 30.0. This is a simulation, not physical display evidence.
+- Live sessions use Fermi Native delivery unless `--shared-delivery` or `--serial-delivery` is given. Low Latency pacing uses a one-frame display queue. `LIMIT` lines add real-frame delay, P95 submission gap and retries.
+
 ## v0.5.5-test2 — CPU motion search
 
 - Motion is now estimated on the CPU by default, from frames that already pass through system memory. It follows up to about 96 pixels of travel per source frame at transfer resolution, against 16 for the Performance shader. The FG GPU still renders every generated frame. `--cpu-motion 0` restores the shader search.
