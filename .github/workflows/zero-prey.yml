@@ -1,0 +1,33 @@
+name: ZERO Prey lighting
+on:
+  push:
+    branches: [zero/rt-570]
+    paths: ['zero/**', '.github/workflows/zero-prey.yml']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: crosire/reshade
+          ref: dc744a0c73d8a0b98e99e88199b9b341f0830833
+          path: zero/sdk
+          persist-credentials: false
+      - name: Build and test (CPU and WARP)
+        shell: cmd
+        run: zero\geometry_rt\build.cmd center
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zero-control-center-570
+          if-no-files-found: error
+          path: |
+            zero/build/zero-geometry-test.exe
+            zero/build/zero-d3d-capture-test.exe
+            zero/build/zero-570-light-test.exe
+            zero/build/ZeroControlCenter.exe
+            zero/build/ZERO.addon64
+            zero/build/START.txt

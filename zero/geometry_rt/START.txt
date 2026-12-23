@@ -1,0 +1,59 @@
+ZERO Control Center | Windows x64 | Experimental Prey capture
+
+Extract the entire artifact. Open ZeroControlCenter.exe. Keep its two test
+executables and ZERO.addon64 together. Browse to Prey.exe if needed.
+Use a known stable CPU configuration. This build uses AVX2 and FMA.
+
+Launch / Attach starts Steam Prey or connects to an existing matching process.
+If Steam stalls, start Prey in Steam during the 90 second wait.
+Run tests is separate and checks CPU and Direct3D WARP.
+Leave GTX 570 unchecked if the card is removed. The optional Fermi test
+checks basic ray intersections only. Nothing here requires CUDA.
+
+For DX11 data, use a compatible full add-on support installation of ReShade
+in Prey. Enable the ReShade option before launching. Identical add-ons are reused. A different
+existing add-on is backed up and restored on exit. Locked files trigger process-only mode. If the host does not load
+the add-on, only process data is available. Attach alone cannot install a probe in an already running game.
+
+Enable Sample meshes to attempt one local-space snapshot every 60 presents.
+This can stall gameplay. Disable sampling to keep recording frame timings.
+The FPS target controls the local RT budget.
+Play for a minute in a loaded area and exit Prey normally. Keep Control Center
+open until the report appears. Open reports and share the newest session
+folder if you want to troubleshoot. No automatic uploads.
+
+process.csv: elapsed time, game CPU normalized across logical processors,
+working set and busiest Prey 3D engine (blank if unavailable). frames.csv: present intervals, draw counts and advice. These
+are application presents across swapchains, not displayed FPS. geometry.csv:
+accepted float3 POSITION draws, local triangle count, readback and BVH
+time, debug rays and hits. Probe rays test local geometry along +Z.
+Zero hits are possible for edge-on meshes. Draw counts include non-world
+passes. No persistent world reconstruction.
+Diagnostic mode leaves composited at zero. No Catalyst service is connected.
+
+If a session is interrupted, close Prey and remove only the ZERO.addon64
+copied beside Prey.exe if still present. Restore any ZERO.addon64.*.bak to ZERO.addon64 after checking its contents. Existing mods are unaffected.
+bindings.csv records the first recognized POSITION layout and vertex shader constant buffer sizes in each sampling window for later mapping.
+
+1.2 Combined RT test (supersedes the diagnostic-only notes above)
+Close Prey. Check Combined RT before Launch / Attach with full ReShade add-on
+support. Leave GTX 570 off unless installed. Play in an SDR 8-bit scene
+without MSAA. Toggle Combined RT during gameplay to compare. The separate
+Sample meshes option adds synchronous indexed geometry diagnostics.
+The RT FPS target adjusts the depth grid, update rate and bounce budget.
+lighting.csv contains per-update rays and hits. frames.csv column 9 counts
+submitted overlays, not proof of visible results. Check lighting.csv for
+depth errors. Capture depends on matching uncleared depth at Present.
+Only visible surfaces are reconstructed. Projection, light direction and
+reflectance are estimates. History lacks motion vectors. Expect ghosting,
+HUD contamination and frame spikes. This does not connect to Catalyst.
+
+1.3 GTX 570 depth lighting
+With GTX 570 checked, all tracing now stays on the 570. The game's GPU shrinks
+depth and color to at most 320 x 200, sends about 750 KB both ways per update
+and never waits. The 570 builds its own search structure from the depth image.
+run zero-570-light-test.exe --fermi to check and time it without a game.
+lighting.csv rows marked 570-depth give trace time, delay in frames and data
+size. The limits above still apply: only visible surfaces, estimated light
+direction and projection, and no motion vectors, so light trails or drops out
+during fast turns.
