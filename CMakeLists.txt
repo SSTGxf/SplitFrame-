@@ -51,3 +51,12 @@ set_tests_properties(mirage_warp_fermi_cache_benchmark PROPERTIES TIMEOUT 90)
 
 add_test(NAME mirage_warp_fermi_native_pool COMMAND Mirage --native-test --warp)
 set_tests_properties(mirage_warp_fermi_native_pool PROPERTIES TIMEOUT 90)
+
+# Two-GPU ray tracing experiment. Scene and BVH come from the author's ZERO RT.
+add_executable(ZeroLink zero/zero_link.cpp)
+target_compile_features(ZeroLink PRIVATE cxx_std_20)
+target_compile_definitions(ZeroLink PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(ZeroLink PRIVATE /W4 /EHsc /utf-8 /arch:AVX2)
+target_link_libraries(ZeroLink PRIVATE d3d11 dxgi d3dcompiler user32 gdi32)
+add_test(NAME zero_link_warp COMMAND ZeroLink --warp --test --width 960 --height 540 --trace-height 270)
+set_tests_properties(zero_link_warp PROPERTIES TIMEOUT 120)

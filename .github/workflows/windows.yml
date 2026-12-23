@@ -74,6 +74,7 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item build/Release/Mirage.exe out/
+          Copy-Item build/Release/ZeroLink.exe out/
           Copy-Item build/Release/MirageTestSource.exe out/
           Copy-Item README.md out/
           Copy-Item multiplier-benchmark.csv out/
