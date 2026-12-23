@@ -21,8 +21,8 @@ struct DepthLight {
     ComPtr<ID3D11Device> game;ComPtr<ID3D11DeviceContext> gameCtx,deferred;ComPtr<ID3D11VertexShader> vs;ComPtr<ID3D11PixelShader> psShrink,psBlend;
     ComPtr<ID3D11Buffer> shrinkSize;Tex original,fullDepth;Srv originalS,fullDepthS;D3D11_TEXTURE2D_DESC backDesc{},depthDesc{};
     // 0 free, 1 leaving the game GPU, 2 on the tracing GPU, 3 usable
-    struct Slot{int state=0;unsigned frame=0;Tex depth,color,light,depthRead,colorRead,lightRead;Srv depthS,colorS,lightS;ComPtr<ID3D11RenderTargetView> depthR,colorR;} slots[3];
-    int current=-1;bool tracing=false;
+    struct Slot{int state=0;unsigned frame=0;Clock::time_point at{};Tex depth,color,light,depthRead,colorRead,lightRead;Srv depthS,colorS,lightS;ComPtr<ID3D11RenderTargetView> depthR,colorR;} slots[3];
+    int current=-1;bool tracing=false;double maxAgeMs=250; // time, not frames: a fast game must not make light blink
 
     explicit DepthLight(ComPtr<ID3D11Device> tracer):dev(std::move(tracer)){
         dev->GetImmediateContext(&ctx);
@@ -128,11 +128,11 @@ struct DepthLight {
         auto c=deferred.Get();c->CopyResource(fullDepth.Get(),depth);c->CopyResource(original.Get(),back);
         for(auto& s:slots)if(!s.state){
             screen(psShrink.Get(),w,h,{s.depthR.Get(),s.colorR.Get()},{originalS.Get(),nullptr,nullptr,fullDepthS.Get()});
-            c->CopyResource(s.depthRead.Get(),s.depth.Get());c->CopyResource(s.colorRead.Get(),s.color.Get());s.state=1;s.frame=frame;break;
+            c->CopyResource(s.depthRead.Get(),s.depth.Get());c->CopyResource(s.colorRead.Get(),s.color.Get());s.state=1;s.frame=frame;s.at=began;break;
         }
         bool shown=false;
-        if(current>=0&&(stats.age=frame-slots[current].frame)<=8){
-            auto& s=slots[current];ComPtr<ID3D11RenderTargetView> target;require(game->CreateRenderTargetView(back,nullptr,&target));
+        if(current>=0&&std::chrono::duration<double,std::milli>(began-slots[current].at).count()<=maxAgeMs){
+            auto& s=slots[current];stats.age=frame-s.frame;ComPtr<ID3D11RenderTargetView> target;require(game->CreateRenderTargetView(back,nullptr,&target));
             screen(psBlend.Get(),backDesc.Width,backDesc.Height,{target.Get()},{originalS.Get(),s.lightS.Get(),s.colorS.Get(),fullDepthS.Get(),s.depthS.Get()});shown=true;
         }
         ComPtr<ID3D11CommandList> list;require(c->FinishCommandList(FALSE,&list));gameCtx->ExecuteCommandList(list.Get(),TRUE);

@@ -54,7 +54,7 @@ int main(int argc,char** argv) try {
     auto depth=DepthLight::tex(game.Get(),W,H,DXGI_FORMAT_R32_TYPELESS,D3D11_BIND_SHADER_RESOURCE);ctx->UpdateSubresource(depth.Get(),0,nullptr,z.data(),W*4,0);
     auto present=[&](unsigned frame,std::vector<uint32_t> const& picture){ctx->UpdateSubresource(back.Get(),0,nullptr,picture.data(),W*4,0);return fx.tick(back.Get(),depth.Get(),100,frame);};
     auto fetch=[&]{ctx->CopyResource(read.Get(),back.Get());D3D11_MAPPED_SUBRESOURCE m{};require(ctx->Map(read.Get(),0,D3D11_MAP_READ,0,&m));std::vector<uint32_t> o(rgb.size());for(UINT y=0;y<H;y++)memcpy(&o[size_t(y)*W],static_cast<char*>(m.pData)+size_t(y)*m.RowPitch,W*4);ctx->Unmap(read.Get(),0);return o;};
-    unsigned frame=0;bool lit=false;for(;frame<600&&fx.stats.updates<4;frame++){lit=present(frame,rgb);ctx->Flush();Sleep(2);}
+    fx.maxAgeMs=1e6;unsigned frame=0;bool lit=false;for(;frame<600&&fx.stats.updates<4;frame++){lit=present(frame,rgb);ctx->Flush();Sleep(2);}
     if(!lit)throw std::runtime_error("no light arrived");
     auto one=fetch();size_t changed=0,sky=0;for(size_t i=0;i<rgb.size();i++){changed+=one[i]!=rgb[i];sky+=z[i]==0&&one[i]!=rgb[i];}
     for(unsigned n=fx.stats.updates;fx.stats.updates<n+3;){present(frame++,rgb);ctx->Flush();Sleep(2);}
