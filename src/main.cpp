@@ -312,7 +312,7 @@ struct Pipeline {
         D3D11_BUFFER_DESC d{}; d.ByteWidth=32; d.Usage=D3D11_USAGE_DEFAULT; d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         check_hresult(f.dev->CreateBuffer(&d,nullptr,constants.put()));
     }
-    UINT quality=0,block=16;bool fastKernel=true,blendFallback=false,refine=false,occlusion=false,cacheKernel=false;
+    UINT quality=0,block=16;bool fastKernel=true,blendFallback=false,refine=false,occlusion=false,cacheKernel=false,edges=false;
     void warm_estimator(bool enhanced=false){
         bool fast=fastKernel&&quality==0&&block==32&&!enhanced;
         if(cacheKernel&&fast){if(!estimateCache)estimateCache=shader(fg,"EstimateCache");}
@@ -362,7 +362,7 @@ struct Pipeline {
     }
     void generate(int prev,int next,bool midpoint,UINT marker=0,UINT phase=0,bool reuseMotion=false,int history=-1,ID3D11UnorderedAccessView* target=nullptr) {
         require(phase<=4&&(!reuseMotion||midpoint),"Invalid temporal phase.");
-        UINT flags=(blendFallback?1u:0u)|(refine?2u:0u)|(occlusion?4u:0u)|(occlusion&&history>=0?8u:0u);
+        UINT flags=(blendFallback?1u:0u)|(refine?2u:0u)|(occlusion?4u:0u)|(occlusion&&history>=0?8u:0u)|(edges?16u:0u);
         UINT config[8]{w,h,midpoint?1u:0u,quality,block,marker,flags,phase};
         fg.ctx->UpdateSubresource(constants.get(),0,nullptr,config,0,0);
         ID3D11Buffer* c=constants.get(); fg.ctx->CSSetConstantBuffers(0,1,&c);
@@ -681,7 +681,7 @@ struct Options {
     bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
     bool captureOnly=false,sameAdapterTest=false;
     bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false,showOptions=false,motionTest=false;
-    int gpuPriority=1,cpuMotion=1;bool sharedDelivery=false,queuedPresent=false;
+    int gpuPriority=1,cpuMotion=1,edgeMotion=1;bool sharedDelivery=false,queuedPresent=false;
     int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent,tracePath;
@@ -721,6 +721,7 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--gpu-priority")o.gpuPriority=integer();
         else if(a==L"--shared-delivery")o.sharedDelivery=true;
         else if(a==L"--queued-present")o.queuedPresent=true;
+        else if(a==L"--edge-motion")o.edgeMotion=integer();
         else if(a==L"--cpu-motion")o.cpuMotion=integer();
         else if(a==L"--motion-test")o.motionTest=true;
         else if(a==L"--show-options")o.showOptions=true;
@@ -1100,7 +1101,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     GraphicsCaptureItem item{nullptr};
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
-    std::cout<<"BUILD 0.5.5-test4 (refresh-aligned delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
+    std::cout<<"BUILD 0.5.5-test5 (edge-aware frames, lower delay, refresh-aligned delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
     if(opt.gpuPriority){raise_priority(source,"source");raise_priority(fg,"fg");}
     else std::cout<<"GPU PRIORITY off"<<std::endl;
     int chosenHeight=opt.transferHeight<0?540:opt.transferHeight;
@@ -1183,6 +1184,15 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     auto interval=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/opt.base));
     // This thread mostly sleeps, but a late wake-up costs a whole refresh.
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
+    // While a game has focus Windows may run this process at reduced clocks and ignore
+    // its 1 ms timer request. Opt out of both; this does not raise its priority class.
+    bool unthrottled=false;
+    {
+        struct Throttle{ULONG version,control,state;} off{1,0x1|0x4,0};
+        using Set=BOOL(WINAPI*)(HANDLE,int,void*,DWORD);
+        auto set=reinterpret_cast<Set>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"SetProcessInformation")));
+        if(set){unthrottled=set(GetCurrentProcess(),4,&off,sizeof(off))!=FALSE;if(!unthrottled){off.control=0x1;unthrottled=set(GetCurrentProcess(),4,&off,sizeof(off))!=FALSE;}}
+    }
     int next=0;bool first=true;
     std::optional<Captured> latestCpu;unsigned cpuSuperseded=0;
     unsigned captured=0,presents=0,dropped=0,generated=0,duplicates=0,cuts=0,gpuCount=0,overBudget=0;
@@ -1312,9 +1322,9 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     unsigned deliveryFull=0;double deliveryPublishMs=0;unsigned deliveryPublished=0;
     auto narrow=[](std::wstring const& text){std::string out;for(wchar_t c:text)out+=c==L'\u00d7'?'x':c<128?static_cast<char>(c):'?';return out;};
     bool linkSampled=false;std::ofstream limitLog(beside_exe(L"mirage-limit-log.txt"),std::ios::out|std::ios::trunc);
-    if(limitLog.is_open())limitLog<<"Mirage 0.5.5-test4\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
+    if(limitLog.is_open())limitLog<<"Mirage 0.5.5-test5\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
         <<"\nmultiplier "<<opt.multiplier<<" pacing "<<opt.pacing<<" transfer "<<w<<"x"<<h<<" output "<<ow<<"x"<<oh<<" cap "<<opt.base
-        <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<'\n';
+        <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<" edge-motion "<<opt.edgeMotion<<" background-throttle "<<(unthrottled?"off":"unknown")<<'\n';
     while(pump()&&IsWindow(src)&&!stop.stopped()){
         if(delivery)delivery->check_failure();
         auto now=Clock::now();
@@ -1513,7 +1523,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                     // Queued images keep their refresh slots while the pair is searched.
                     while(!cpuMotion->ready()){if(delivery)delivery->tick();std::this_thread::sleep_for(300us);}
                     cpuVectors=cpuMotion->result()&&eligible&&midpointCapacity;
-                    if(cpuVectors){p->set_motion(*cpuMotion);p->block=16;cpuMotionMs+=ms(Clock::now()-motionStart);++cpuMotionCount;}
+                    if(cpuVectors){p->set_motion(*cpuMotion);p->block=16;p->edges=opt.edgeMotion!=0;cpuMotionMs+=ms(Clock::now()-motionStart);++cpuMotionCount;}
                 }
             }
             auto finishPhase=[&](UINT plane){
@@ -1557,7 +1567,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                     }
                 }
                 else if(present(true)){++generated;midpointAccepted=true;if(!reportedFirstMidpoint){reportedFirstMidpoint=true;std::cout<<"FG: first midpoint accepted (not proof of display)."<<std::endl;}}else ++fgPresentDrops;
-                p->block=gpuBlock;
+                p->block=gpuBlock;p->edges=false;
             }else if(first)++warmupFrames;else if(paused||mode==1)++pausedFrames;else if(cut)++cuts;else {
                 ++schedulerSkips;if(repeat)++skipRepeat;else ++skipCapacity;
             }
@@ -1729,6 +1739,23 @@ static int motion_test(Gpu const& s,Gpu const& f){
         f.ctx->Unmap(read.get(),0);
         std::cout<<"CPU MOTION phase="<<phase<<" correct="<<100.0*good/total<<"%"<<std::endl;
         require(double(good)/total>=0.95,"CPU motion reconstruction failed.");
+    }
+    {   // A foreground box moves against the background; edge selection must help and never hurt the pan.
+        auto scene=[&](int half){std::vector<uint8_t> out(size_t(W)*H*4);
+            for(int y=0;y<H;++y)for(int x=0;x<W;++x){auto k=(size_t(y)*W+x)*4;int cx=300+half*10;
+                bool box=std::abs(x-cx)<61&&std::abs(y-180)<53;
+                uint8_t v=box?uint8_t(value(x-half*10+900,y+400)/2+120):uint8_t(value(x+half*6,y)/2);
+                out[k]=out[k+1]=out[k+2]=v;out[k+3]=255;}return out;};
+        auto s0=scene(0),s1=scene(1),s2=scene(2);cpu.reset();cpu.frame(s0.data(),W,H);require(cpu.frame(s2.data(),W,H),"Edge scene has no vectors.");
+        p.upload_cpu(s0.data(),0);p.upload_cpu(s2.data(),1);p.set_motion(cpu);double error[2]{};
+        for(int mode=0;mode<2;++mode){
+            p.edges=mode==1;p.generate(0,1,true,0,0,true);f.ctx->CopyResource(read.get(),p.result.get());
+            D3D11_MAPPED_SUBRESOURCE m{};check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));
+            for(int y=32;y<H-32;++y)for(int x=32;x<W-32;++x){double d=double(static_cast<const uint8_t*>(m.pData)[size_t(y)*m.RowPitch+x*4])-s1[(size_t(y)*W+x)*4];error[mode]+=d*d;}
+            f.ctx->Unmap(read.get(),0);error[mode]/=double(W-64)*(H-64);
+        }
+        p.edges=false;std::cout<<"EDGE MOTION mean squared error block="<<error[0]<<" edge-aware="<<error[1]<<std::endl;
+        require(error[1]<error[0]*0.95,"Edge-aware motion did not reduce error.");
     }
     std::cout<<"CPU MOTION TEST: 48-pixel pan reconstructed for all phases; search_ms="<<took<<std::endl;return 0;
 }

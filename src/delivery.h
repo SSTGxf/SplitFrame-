@@ -420,6 +420,7 @@ public:
     FrameDelivery(Gpu const& producer,Gpu consumer,Options const& o,UINT w,UINT h):fg(producer),output(std::move(consumer)),opt(o),swapW(w),swapH(h){
         atlasPlanes=multiplier_planes(o.multiplier);
         native=o.fermiNative;nativeBlocking=o.blockingPresent;
+        timeline.decay=o.pacing==0?12:o.pacing==1?32:64;
         require(native||atlasPlanes<=3,"4x requires Fermi Native delivery.");
         if(native){
             nativeImages=std::vector<NativeImage>(atlasPlanes==4?16:12);

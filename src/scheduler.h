@@ -176,8 +176,8 @@ static_assert(!phase_expired(16000,16000,false)&&phase_expired(24000,16000,false
 // Presentation timeline for native delivery. Source times are smoothed and shown
 // after a small adaptive delay, so arrival jitter does not become motion judder.
 struct SourceTimeline{
-    int64_t clock=0,delay=0,tail=0;bool active=false;
-    constexpr void reset(){*this=SourceTimeline{};}
+    int64_t clock=0,delay=0,tail=0,decay=32;bool active=false;
+    constexpr void reset(){auto keep=decay;*this=SourceTimeline{};decay=keep;}
     // Returns the due time of the first image in this packet.
     constexpr int64_t anchor(int64_t capture,int64_t now,int64_t cadence,int64_t refresh){
         if(cadence<1000)cadence=1000;
@@ -187,7 +187,7 @@ struct SourceTimeline{
         if(!active||error>cadence||error<-cadence){clock=capture;delay=now-capture;active=true;}
         else clock+=cadence+error/12;
         int64_t need=now-clock;
-        if(need>delay)delay=need;else delay-=(delay-need)/48;
+        if(need>delay)delay=need;else delay-=(delay-need)/decay;
         int64_t at=clock+delay,floor=tail+refresh/2;
         return tail&&at<floor?floor:at;
     }

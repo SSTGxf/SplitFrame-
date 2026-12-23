@@ -1,5 +1,12 @@
 # SplitFrame Studio / Mirage v0.5.4 (display-delivery candidate)
 
+## v0.5.5-test5 — Edge-aware frames and lower delay
+
+- Generated pixels near moving edges choose between their own motion block and three neighbours. Uniform areas skip the work. `--edge-motion 0` disables it. In the bundled synthetic scene, mean squared error fell from 107 to 31.
+- CPU motion tries the previous pair's vectors and solved neighbours before a full search. Synthetic 960x540 scenes took about 45% less time with unchanged quality.
+- The presenter's adaptive delay recovers faster, especially with Low Latency pacing. The process opts out of Windows background power and timer throttling, and motion threads run at highest thread priority within the normal priority class.
+- Physical test4 result for reference (Prey capped at 30, RX 5700 XT and GTX 570, 59.97 Hz): 59.4 submitted frames per second, 29.6 generated, 56 ms mean capture-to-Present age. Test5 is not yet physically measured.
+
 ## v0.5.5-test4 — Refresh-aligned delivery
 
 - Native delivery submits at most one image per desktop refresh, aligned to the DWM composition clock, with a sync interval of zero. A driver that blocks inside Present can no longer stall capture and generation. `--queued-present` restores the previous VSync queue. If DWM timing is unavailable it falls back automatically.

@@ -14,8 +14,12 @@
 #include <thread>
 #include <atomic>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 class CpuMotion {
     static constexpr int kPad=64,kLevels=4;
+    static constexpr int kGood=256*3; // mean luma error below 3/255 after refinement
     struct Plane {
         int w=0,h=0,stride=0;std::vector<uint8_t> memory;
         uint8_t* row(int y){return memory.data()+size_t(y+kPad)*stride+kPad;}
@@ -33,7 +37,7 @@ class CpuMotion {
     struct Vec{int x=0,y=0;bool operator==(Vec const& o)const{return x==o.x&&y==o.y;}};
     Pyramid images[2];int current=0;bool previousValid=false;
     int w=0,h=0,bw=0,bh=0;
-    std::vector<Vec> field,smooth;std::vector<Vec> coarse;std::vector<int> error;
+    std::vector<Vec> field,smooth,past;bool havePast=false;std::vector<Vec> coarse;std::vector<int> error;
     static int total(__m128i v){return _mm_cvtsi128_si32(v)+_mm_cvtsi128_si32(_mm_srli_si128(v,8));}
     static int sad8(const uint8_t* a,int as,const uint8_t* b,int bs){
         auto sum=_mm_setzero_si128();
@@ -88,6 +92,19 @@ class CpuMotion {
             // Exact static content (HUD, letterbox, menus) needs no search.
             int still=cost16(px,py,{});
             if(still<96){field[size_t(j)*bw+i]={};error[size_t(j)*bw+i]=still;continue;}
+            // Motion usually continues. Try last pair's vector and solved neighbours first,
+            // and search widely only where none of them explains the block.
+            {
+                Vec guess{};int cost=still;
+                auto attempt=[&](Vec d){int e=cost16(px,py,d);if(e<cost){cost=e;guess=d;}};
+                if(havePast)attempt(past[size_t(j)*bw+i]);
+                if(i)attempt(field[size_t(j)*bw+i-1]);
+                if(j>j0){attempt(field[size_t(j-1)*bw+i]);if(i+1<bw)attempt(field[size_t(j-1)*bw+i+1]);}
+                if(cost<kGood*4){
+                    for(int pass=0;pass<2;++pass){Vec c=guess;for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x)if(x||y)attempt({c.x+x,c.y+y});if(guess==c)break;}
+                    if(cost<kGood){field[size_t(j)*bw+i]=guess;error[size_t(j)*bw+i]=cost;continue;}
+                }
+            }
             // Quarter scale full search, then the coarse vector as an independent start.
             Vec closeStart{};int score=1<<30;
             for(int y=-5;y<=5;++y)for(int x=-5;x<=5;++x){
@@ -136,7 +153,14 @@ class CpuMotion {
         wake.notify_one();work(*this,0);
         std::unique_lock lock(mutex);done.wait(lock,[&]{return !busy;});
     }
+    // Short bursts with a deadline: do not queue behind the game's worker threads.
+    static void urgent(){
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
+#endif
+    }
     void run(std::stop_token stop){
+        urgent();
         for(;;){
             void(*work)(CpuMotion&,int);
             {std::unique_lock lock(mutex);if(!wake.wait(lock,stop,[&]{return job!=nullptr;}))return;work=job;job=nullptr;}
@@ -150,6 +174,7 @@ class CpuMotion {
     struct Request{const uint8_t* data=nullptr;int w=0,h=0;bool search=false;} request;
     std::atomic_bool finished{true};bool outcome=false;std::jthread driver;
     void drive(std::stop_token stop){
+        urgent();
         for(;;){
             Request r;
             {std::unique_lock lock(asyncMutex);if(!asyncWake.wait(lock,stop,[&]{return request.data!=nullptr;}))return;r=request;request={};}
@@ -175,7 +200,7 @@ public:
         if(width!=w||height!=h){
             w=width;h=height;bw=(w+15)/16;bh=(h+15)/16;previousValid=false;
             for(auto& image:images)for(int l=0;l<kLevels;++l)image[l].size(std::max(1,w>>l),std::max(1,h>>l));
-            field.assign(size_t(bw)*bh,{});smooth=field;error.assign(field.size(),0);
+            field.assign(size_t(bw)*bh,{});smooth=past=field;havePast=false;error.assign(field.size(),0);
             coarse.assign(size_t(coarseWidth())*((bh+1)/2),{});texels.assign(field.size()*4,0.f);
         }
         current^=1;input=bgra;
@@ -183,10 +208,11 @@ public:
         auto& image=images[current];image[0].extend();
         for(int l=1;l<kLevels;++l){half(image[l-1],image[l]);image[l].extend();}
         bool ready=previousValid&&search;previousValid=true;
-        if(!ready)return false;
+        if(!ready){havePast=false;return false;}
         both([](CpuMotion& m,int s){int n=(m.bh+1)/2;m.searchCoarse(s*n/2,(s+1)*n/2);});
         both([](CpuMotion& m,int s){m.searchFine(s*m.bh/2,(s+1)*m.bh/2);});
         both([](CpuMotion& m,int s){m.filter(s*m.bh/2,(s+1)*m.bh/2);});
+        past=smooth;havePast=true;
         for(size_t k=0;k<smooth.size();++k){
             texels[k*4]=float(smooth[k].x);texels[k*4+1]=float(smooth[k].y);
             texels[k*4+2]=float(error[k])/(256.f*255.f);texels[k*4+3]=1.f;

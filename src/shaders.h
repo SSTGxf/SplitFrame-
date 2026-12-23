@@ -124,6 +124,35 @@ void EstimateCache(uint3 group:SV_GroupID,uint3 lane:SV_GroupThreadID){
         motionOut[group.xy]=float4(float2(best),residual,1);
     }
 }
+float matchCost(int2 a,int2 b){
+    float e=0;
+    e+=abs(luminance(prevImage.Load(int3(bounded(a),0)).rgb)-luminance(nextImage.Load(int3(bounded(b),0)).rgb));
+    e+=abs(luminance(prevImage.Load(int3(bounded(a+int2(-2,0)),0)).rgb)-luminance(nextImage.Load(int3(bounded(b+int2(-2,0)),0)).rgb));
+    e+=abs(luminance(prevImage.Load(int3(bounded(a+int2(2,0)),0)).rgb)-luminance(nextImage.Load(int3(bounded(b+int2(2,0)),0)).rgb));
+    e+=abs(luminance(prevImage.Load(int3(bounded(a+int2(0,-2)),0)).rgb)-luminance(nextImage.Load(int3(bounded(b+int2(0,-2)),0)).rgb));
+    e+=abs(luminance(prevImage.Load(int3(bounded(a+int2(0,2)),0)).rgb)-luminance(nextImage.Load(int3(bounded(b+int2(0,2)),0)).rgb));
+    return e;
+}
+// Object edges cross motion blocks. Where neighbouring blocks disagree, let each pixel
+// take the vector that matches best around it. Uniform areas cost three extra loads.
+float4 edgeVector(int2 p,int2 blockId,float4 own,float t){
+    int size=int(blockSize);int2 inside=p-blockId*size;
+    int2 side=int2(inside.x<size/2?-1:1,inside.y<size/2?-1:1);
+    int2 last=int2((int(width)+size-1)/size,(int(height)+size-1)/size)-1;
+    float4 near0=motionIn.Load(int3(clamp(blockId+int2(side.x,0),int2(0,0),last),0));
+    float4 near1=motionIn.Load(int3(clamp(blockId+int2(0,side.y),int2(0,0),last),0));
+    float4 near2=motionIn.Load(int3(clamp(blockId+side,int2(0,0),last),0));
+    [branch] if(all(near0.xy==own.xy)&&all(near1.xy==own.xy)&&all(near2.xy==own.xy))return own;
+    float4 options[4]={own,near0,near1,near2};
+    float4 best=own;float lowest=1e9;
+    [loop] for(int k=0;k<4;++k){
+        if(options[k].z>=0.12)continue;
+        float2 d=options[k].xy;
+        float e=matchCost(p-int2(round(d*(2.0*t))),p+int2(round(d*(2.0*(1.0-t)))))+(k==0?0.0:0.01);
+        if(e<lowest){lowest=e;best=options[k];}
+    }
+    return best;
+}
 [numthreads(16,8,1)]
 void Interpolate(uint3 id : SV_DispatchThreadID) {
     if (id.x>=width || id.y>=height) return;
@@ -132,10 +161,11 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
         // Supported block sizes are 16 and 32. Avoid per-pixel integer division.
         int2 blockId=(blockSize==32)?(p>>5):(p>>4);
         float4 m=motionIn.Load(int3(blockId,0));
+        float t=phaseTime();
+        [branch] if((padding.y&16u)!=0)m=edgeVector(p,blockId,m,t);
         [branch] if (m.z<0.12) {
             int2 d=int2(m.xy);
             // Phase zero retains the exact 2x integer motion path.
-            float t=phaseTime();
             int2 da=d,db=d;
             if(padding.z!=0){
                 da=int2(round(float2(d)*(2.0*t)));
@@ -176,7 +206,6 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
         if((padding.y&1u)!=0){
             float3 a=prevImage.Load(int3(p,0)).rgb;
             float3 b=nextImage.Load(int3(p,0)).rgb;
-            float t=phaseTime();
             imageOut[id.xy]=tagged(lerp(a,b,t),p);
             return;
         }
