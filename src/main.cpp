@@ -42,6 +42,7 @@
 #include "scheduler.h"
 #include "shaders.h"
 #include "sensors.h"
+#include "cpu_motion.h"
 
 using winrt::com_ptr;
 using winrt::check_hresult;
@@ -315,6 +316,12 @@ struct Pipeline {
         bool fast=fastKernel&&quality==0&&block==32&&!enhanced;
         if(cacheKernel&&fast){if(!estimateCache)estimateCache=shader(fg,"EstimateCache");}
         else{auto& kernel=fast?estimateFast:estimate;if(!kernel)kernel=shader(fg,fast?"EstimateFast":"Estimate");}
+    }
+    // Replace the estimated field with CPU vectors, one per 16-pixel block.
+    // The caller sets block=16 and generates with reuseMotion.
+    void set_motion(CpuMotion const& cpu){
+        require(UINT(cpu.width())==bw&&UINT(cpu.height())==bh,"CPU motion size mismatch.");
+        fg.ctx->UpdateSubresource(motion.get(),0,nullptr,cpu.texels.data(),bw*16,0);
     }
     void upload_cpu(const uint8_t* bytes,int slot,UINT pitch=0) {
         if(!pitch)pitch=w*4;
@@ -672,8 +679,8 @@ struct Options {
     int source=-1,fg=-1,base=30,duration=0,quality=0,transferHeight=720,pacing=1,multiplier=2,outputHeight=0,enhance=0;
     bool overlay=false,vsync=false,hud=false,legacyPresent=false,fastLegacy=false,dedupe=false,legacyUpload=false,fabricBenchmark=false;
     bool captureOnly=false,sameAdapterTest=false;
-    bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false,showOptions=false;
-    int gpuPriority=1;
+    bool blockingPresent=false,dynamicLiveUpload=false,blendFallback=false,serialDelivery=false,deliveryTest=false,outputBufferTest=false,postTest=false,fermiNative=false,fermiCache=false,nativeTest=false,showOptions=false,motionTest=false;
+    int gpuPriority=1,cpuMotion=1;
     int hudScale=100,hudOpacity=94,hudCorner=1;
     uintptr_t hwnd=0; bool benchmark=false,scaleTest=false,compare=false; int benchWidth=1280,benchHeight=720;
     std::wstring title,output,stopEvent,tracePath;
@@ -711,6 +718,8 @@ static Options parse(int argc,wchar_t** argv) {
         else if(a==L"--fermi-cache")o.fermiCache=true;
         else if(a==L"--native-test")o.nativeTest=true;
         else if(a==L"--gpu-priority")o.gpuPriority=integer();
+        else if(a==L"--cpu-motion")o.cpuMotion=integer();
+        else if(a==L"--motion-test")o.motionTest=true;
         else if(a==L"--show-options")o.showOptions=true;
         else if(a==L"--blend-fallback")o.blendFallback=true;
         else if(a==L"--fabric-benchmark")o.fabricBenchmark=true;
@@ -737,8 +746,8 @@ static Options parse(int argc,wchar_t** argv) {
     require(o.quality>=0&&o.quality<=2&&o.benchWidth>=64&&o.benchWidth<=4096&&o.benchHeight>=64&&o.benchHeight<=4096,"Invalid quality or benchmark dimensions.");
     require(o.pacing>=0&&o.pacing<=2,"Invalid pacing mode.");
     require(o.transferHeight==-2||o.transferHeight==360||o.transferHeight==-1||o.transferHeight==0||o.transferHeight==540||o.transferHeight==720||o.transferHeight==1080,"Invalid transfer height.");
-    require(o.multiplier>=0&&o.multiplier<=4&&o.gpuPriority>=0&&o.gpuPriority<=1&&(o.outputHeight==0||o.outputHeight==720||o.outputHeight==1080)&&o.enhance>=0&&o.enhance<=2,"Invalid multiplier or enhancement.");
-    require(!o.warp||o.test||o.benchmark||o.scaleTest||o.fabricBenchmark||o.outputBufferTest||o.postTest||o.nativeTest,"WARP is diagnostic only.");
+    require(o.multiplier>=0&&o.multiplier<=4&&o.gpuPriority>=0&&o.gpuPriority<=1&&o.cpuMotion>=0&&o.cpuMotion<=1&&(o.outputHeight==0||o.outputHeight==720||o.outputHeight==1080)&&o.enhance>=0&&o.enhance<=2,"Invalid multiplier or enhancement.");
+    require(!o.warp||o.test||o.benchmark||o.scaleTest||o.fabricBenchmark||o.outputBufferTest||o.postTest||o.nativeTest||o.motionTest,"WARP is diagnostic only.");
     require(!(o.fermiNative&&o.serialDelivery),"Choose Fermi Native or serial compatibility, not both.");
     require(o.title.empty()||!o.automatic,"Choose --window or --auto, not both.");
     if(o.multiplier==4&&!o.fermiNative&&!o.benchmark){
@@ -1083,7 +1092,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     GraphicsCaptureItem item{nullptr};
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
-    std::cout<<"BUILD 0.5.5-test1 (4x, GPU priority, LIMIT readout)"<<std::endl;
+    std::cout<<"BUILD 0.5.5-test2 (CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
     if(opt.gpuPriority){raise_priority(source,"source");raise_priority(fg,"fg");}
     else std::cout<<"GPU PRIORITY off"<<std::endl;
     int chosenHeight=opt.transferHeight<0?540:opt.transferHeight;
@@ -1277,6 +1286,8 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     };
     std::cout<<"Capture "<<w<<"x"<<h<<" cap "<<opt.base<<" FPS; dedicated source worker. F12 stops."<<std::endl;
     RefreshBudget phaseBudget;
+    std::unique_ptr<CpuMotion> cpuMotion;if(opt.cpuMotion&&opt.multiplier!=1)cpuMotion=std::make_unique<CpuMotion>();
+    double cpuMotionMs=0;unsigned cpuMotionCount=0;
     DistinctCadence distinct;
     Clock::time_point changedAt{};
     unsigned changed=0,suppressed=0,ageSkips=0,queueSkips=0;
@@ -1291,9 +1302,9 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     unsigned deliveryFull=0;double deliveryPublishMs=0;unsigned deliveryPublished=0;
     auto narrow=[](std::wstring const& text){std::string out;for(wchar_t c:text)out+=c==L'\u00d7'?'x':c<128?static_cast<char>(c):'?';return out;};
     bool linkSampled=false;std::ofstream limitLog(beside_exe(L"mirage-limit-log.txt"),std::ios::out|std::ios::trunc);
-    if(limitLog.is_open())limitLog<<"Mirage 0.5.5-test1\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
+    if(limitLog.is_open())limitLog<<"Mirage 0.5.5-test2\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
         <<"\nmultiplier "<<opt.multiplier<<" pacing "<<opt.pacing<<" transfer "<<w<<"x"<<h<<" output "<<ow<<"x"<<oh<<" cap "<<opt.base
-        <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<'\n';
+        <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<'\n';
     while(pump()&&IsWindow(src)&&!stop.stopped()){
         if(delivery)delivery->check_failure();
         auto now=Clock::now();
@@ -1482,6 +1493,16 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 return delivery&&w==ow&&h==oh&&!extra?delivery->direct_target(plane):nullptr;
             };
             auto firstTarget=eligible?direct(0):nullptr;
+            // Every real frame enters in order so the pair always matches prior -> frame.
+            bool cpuVectors=false;const UINT gpuBlock=p->block;
+            if(cpuMotion){
+                if(paused)cpuMotion->reset();
+                else{
+                    auto motionStart=Clock::now();
+                    cpuVectors=cpuMotion->frame(frame->pixels.data(),int(w),int(h),eligible&&midpointCapacity)&&eligible&&midpointCapacity;
+                    if(cpuVectors){p->set_motion(*cpuMotion);p->block=16;cpuMotionMs+=ms(Clock::now()-motionStart);++cpuMotionCount;}
+                }
+            }
             auto finishPhase=[&](UINT plane){
                 auto target=delivery->direct_target(plane);
                 if(target)post.apply(p->result.get(),ow,oh,extra,target->image.get(),target->write.get());
@@ -1490,7 +1511,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             int previous=(next+2)%3,older=historyCount>=2&&!cut?(next+1)%3:-1;
             if(eligible&&midpointCapacity){
                 midpointId=delivery?delivery->allocate_id():presentId+1;
-                ++fgAttempts;auto dispatchStart=Clock::now();gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,phase_code(mode,0),false,older,firstTarget?firstTarget->write.get():nullptr);
+                ++fgAttempts;auto dispatchStart=Clock::now();gpuTimer.start();p->generate(previous,next,true,marker?2u:0u,phase_code(mode,0),cpuVectors,older,firstTarget?firstTarget->write.get():nullptr);
                 gpuTimer.stop();trackCompletion();
                 midpointCpuMs+=ms(Clock::now()-dispatchStart);
                 // Periodic nonblocking evidence, even without diagnostic markers.
@@ -1523,6 +1544,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                     }
                 }
                 else if(present(true)){++generated;midpointAccepted=true;if(!reportedFirstMidpoint){reportedFirstMidpoint=true;std::cout<<"FG: first midpoint accepted (not proof of display)."<<std::endl;}}else ++fgPresentDrops;
+                p->block=gpuBlock;
             }else if(first)++warmupFrames;else if(paused||mode==1)++pausedFrames;else if(cut)++cuts;else {
                 ++schedulerSkips;if(repeat)++skipRepeat;else ++skipCapacity;
             }
@@ -1614,8 +1636,9 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
             auto limit=classify(load);
             std::ostringstream limitLine;limitLine<<std::fixed<<std::setprecision(1)<<"LIMIT "<<limit_text(limit)
                 <<" | game="<<load.arrivals<<" new="<<load.distinct<<" generated="<<generated/seconds<<" out="<<load.presents<<"/"<<load.hz<<"Hz mode="<<load.multiplier
-                <<"x | copyMs="<<load.readbackMs<<" fgMsPerFrame="<<load.fgMs<<" frameTimeMs="<<load.cadenceMs<<" late="<<wasted
-                <<" gpu%="<<ss.util<<"/"<<fs.util;
+                <<"x | copyMs="<<load.readbackMs<<" cpuMotionMs="<<(cpuMotionCount?cpuMotionMs/cpuMotionCount:0.0)<<" fgMsPerFrame="<<load.fgMs<<" frameTimeMs="<<load.cadenceMs<<" late="<<wasted
+                <<" skipped(old/queue/cut/same)="<<ageSkips<<'/'<<queueSkips<<'/'<<cuts<<'/'<<suppressed
+                <<" gpu%="<<ss.util<<"/"<<fs.util;cpuMotionMs=0;cpuMotionCount=0;
             std::cout<<limitLine.str()<<std::endl;
             if(limitLog.is_open()){limitLog<<ms(end-start)/1000.0<<"s "<<limitLine.str()<<'\n';limitLog.flush();}
             // The link idles down on the desktop, so sample it again under game load.
@@ -1663,6 +1686,36 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     while(!producer.done()){pump();std::this_thread::sleep_for(1ms);}
     std::cout<<"SHUTDOWN capture worker stopped"<<std::endl;
     if(IsWindow(dest))DestroyWindow(dest);return targetGone?42:0;
+}
+// A 48-pixel pan is outside the shader search. CPU vectors must reconstruct every phase.
+static int motion_test(Gpu const& s,Gpu const& f){
+    constexpr int W=640,H=360,travel=48;
+    auto value=[](int x,int y){ // smooth texture so all pyramid levels carry signal
+        auto cell=[](int cx,int cy){return int(pattern(cx,cy));};
+        int gx=x>=0?x/16:-((15-x)/16),gy=y/16,fx=x-gx*16,fy=y-gy*16;
+        return uint8_t((cell(gx,gy)*(16-fx)*(16-fy)+cell(gx+1,gy)*fx*(16-fy)+cell(gx,gy+1)*(16-fx)*fy+cell(gx+1,gy+1)*fx*fy)/256);
+    };
+    auto image=[&](int shift){std::vector<uint8_t> out(size_t(W)*H*4);
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x){auto k=(size_t(y)*W+x)*4;out[k]=out[k+1]=out[k+2]=value(x-shift,y);out[k+3]=255;}return out;};
+    auto a=image(0),b=image(travel);CpuMotion cpu;
+    require(!cpu.frame(a.data(),W,H),"CPU motion reported vectors without a pair.");
+    auto start=Clock::now();require(cpu.frame(b.data(),W,H),"CPU motion produced no vectors.");double took=ms(Clock::now()-start);
+    Pipeline p(s,f,W,H);p.block=16;p.upload_cpu(a.data(),0);p.upload_cpu(b.data(),1);p.set_motion(cpu);
+    auto read=texture(f,W,H,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
+    const int shifts[5]{24,16,32,12,36};
+    for(UINT phase=0;phase<5;++phase){
+        p.generate(0,1,true,0,phase,true);f.ctx->CopyResource(read.get(),p.result.get());
+        D3D11_MAPPED_SUBRESOURCE m{};check_hresult(f.ctx->Map(read.get(),0,D3D11_MAP_READ,0,&m));
+        size_t good=0,total=0;
+        for(int y=32;y<H-32;++y)for(int x=80;x<W-80;++x){
+            int got=static_cast<const uint8_t*>(m.pData)[size_t(y)*m.RowPitch+x*4];
+            if(std::abs(got-int(value(x-shifts[phase],y)))<=3)++good;++total;
+        }
+        f.ctx->Unmap(read.get(),0);
+        std::cout<<"CPU MOTION phase="<<phase<<" correct="<<100.0*good/total<<"%"<<std::endl;
+        require(double(good)/total>=0.95,"CPU motion reconstruction failed.");
+    }
+    std::cout<<"CPU MOTION TEST: 48-pixel pan reconstructed for all phases; search_ms="<<took<<std::endl;return 0;
 }
 static int post_test(Gpu const& g){
     constexpr UINT w=64,h=32,ow=128,oh=64;
@@ -1813,14 +1866,14 @@ int wmain(int argc,wchar_t** argv) {
         auto opt=parse_with_file(argc,argv);
         if(opt.showOptions){
             std::cout<<"OPTIONS multiplier="<<opt.multiplier<<" pacing="<<opt.pacing<<" transferHeight="<<opt.transferHeight<<" baseFps="<<opt.base
-                <<" fermiNative="<<opt.fermiNative<<" vsync="<<opt.vsync<<" gpuPriority="<<opt.gpuPriority<<std::endl;return 0;
+                <<" fermiNative="<<opt.fermiNative<<" vsync="<<opt.vsync<<" gpuPriority="<<opt.gpuPriority<<" cpuMotion="<<opt.cpuMotion<<std::endl;return 0;
         }
         auto all=adapters();
-        if(opt.list||(!opt.test&&!opt.benchmark&&!opt.scaleTest&&!opt.fabricBenchmark&&!opt.deliveryTest&&!opt.outputBufferTest&&!opt.postTest&&!opt.nativeTest&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
+        if(opt.list||(!opt.test&&!opt.benchmark&&!opt.scaleTest&&!opt.fabricBenchmark&&!opt.deliveryTest&&!opt.outputBufferTest&&!opt.postTest&&!opt.nativeTest&&!opt.motionTest&&opt.title.empty()&&!opt.automatic&&!opt.hwnd)){list(all);return 0;}
         if(opt.warp) {
             require(!opt.deliveryTest,"Shared delivery test requires physical hardware; WARP is not a shared-resource compatibility gate.");
             std::cout<<"WARP synthetic test: no physical hardware validation.\n";
-            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.nativeTest)return native_test(f);if(opt.postTest)return post_test(f);if(opt.outputBufferTest)return output_buffer_test(f);if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
+            auto s=make_gpu(nullptr,true),f=make_gpu(nullptr,true);if(opt.motionTest)return motion_test(s,f);if(opt.nativeTest)return native_test(f);if(opt.postTest)return post_test(f);if(opt.outputBufferTest)return output_buffer_test(f);if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);if(opt.scaleTest)return scale_test(s);if(opt.compare)return compare_roles(s,f,opt);return opt.benchmark?benchmark(s,f,opt):self_test(s,f,static_cast<UINT>(opt.quality));
         }
         if(opt.source<0)opt.source=unique_vendor(all,0x1002);
         if(opt.fg<0)opt.fg=unique_vendor(all,0x10de);
@@ -1830,6 +1883,7 @@ int wmain(int argc,wchar_t** argv) {
         require(!(a.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&!(b.desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE),"Software adapter not allowed.");
         std::wcout<<L"Source: "<<a.desc.Description<<L"\nFG: "<<b.desc.Description<<L"\n";
         auto s=make_gpu(a.ptr.get(),false),f=make_gpu(b.ptr.get(),false);
+        if(opt.motionTest)return motion_test(s,f);
         if(opt.nativeTest)return native_test(f);if(opt.postTest)return post_test(f);if(opt.outputBufferTest)return output_buffer_test(f);
         if(opt.deliveryTest)return delivery_test(f,make_gpu(b.ptr.get(),false));
         if(opt.fabricBenchmark)return fabric_benchmark(s,f,opt);

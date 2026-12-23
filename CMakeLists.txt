@@ -41,6 +41,8 @@ add_test(NAME mirage_warp_post COMMAND Mirage --post-test --warp)
 add_test(NAME mirage_warp_triple_benchmark COMMAND Mirage --benchmark --warp --width 128 --height 96 --multiplier 3)
 set_tests_properties(mirage_warp_post mirage_warp_triple_benchmark PROPERTIES TIMEOUT 90)
 
+add_test(NAME mirage_warp_cpu_motion COMMAND Mirage --motion-test --warp)
+set_tests_properties(mirage_warp_cpu_motion PROPERTIES TIMEOUT 90)
 add_test(NAME mirage_warp_quad_benchmark COMMAND Mirage --benchmark --warp --width 128 --height 96 --multiplier 4)
 set_tests_properties(mirage_warp_quad_benchmark PROPERTIES TIMEOUT 90)
 

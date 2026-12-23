@@ -1,5 +1,11 @@
 # SplitFrame Studio / Mirage v0.5.4 (display-delivery candidate)
 
+## v0.5.5-test2 — CPU motion search
+
+- Motion is now estimated on the CPU by default, from frames that already pass through system memory. It follows up to about 96 pixels of travel per source frame at transfer resolution, against 16 for the Performance shader. The FG GPU still renders every generated frame. `--cpu-motion 0` restores the shader search.
+- It uses the engine thread plus one helper. Synthetic 960x540 scenes took about 2-4 ms per source frame on a 2.8 GHz server core. Ryzen timings and in-game quality are unverified; the `LIMIT` line reports `cpuMotionMs`.
+- The `LIMIT` line also counts pairs skipped because they were too old, queued behind an overdue frame, or a scene cut.
+
 ## v0.5.5-test1 — 4×, GPU priority and limit readout
 
 - Fermi Native accepts `--multiplier 4`: phases at one-quarter, one-half and three-quarters from one motion estimate. The refresh budget still limits it, so 30 source FPS needs 120 Hz or more to show every phase. Other delivery modes fall back to 3×. Low Latency pacing keeps its 2× ceiling.
