@@ -1,5 +1,12 @@
 # SplitFrame Studio / Mirage v0.5.4 (display-delivery candidate)
 
+## v1 Beta 4 — Fast camera turns
+
+- Fixes shredded in-between frames during fast turns. Motion search reached 96 pixels between two game frames; a recorded Prey flick moves the picture 220 to 420 pixels at 1728x1080. In dark scenes the false matches also passed the error check.
+- CPU motion now fits one smooth camera motion to the whole picture (up to 448 pixels), then lets each block follow the camera, hold still (weapon, HUD) or move on its own, with neighbours voting. Weapon and HUD pixels are no longer dragged into the background or repeated at the border.
+- A pair with too little in common repeats a real frame. `LIMIT` lines count these as `unmatched`.
+- Checked offline with frames from a user-recorded Prey clip. Physical results for this build are pending.
+
 ## v1 Beta 3 — Mirage shows over the game on one monitor
 
 - Explains the 30-32 displayed frames per second in the Beta 1 and Beta 2 ETW recordings. Mirage used an ordinary window on the game's monitor. In each recording's first second it displayed about 29 extra frames of its own; afterwards 0-2 per second. This is consistent with the focused game covering the window. The recordings do not contain window positions.

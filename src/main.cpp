@@ -1121,7 +1121,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     GraphicsCaptureItem item{nullptr};
     check_hresult(factory->CreateForWindow(src,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto size=item.Size();require(size.Width>0&&size.Height>0,"Empty capture item.");
-    std::cout<<"BUILD v1-beta2 (display bridge, auto mode, edge-aware frames, lower delay, refresh-aligned delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
+    std::cout<<"BUILD v1-beta4 (camera-aware motion, over-game output, display bridge, auto mode, edge-aware frames, lower delay, refresh-aligned delivery, CPU motion, 4x, GPU priority, LIMIT readout) cpu-motion="<<opt.cpuMotion<<std::endl;
     if(opt.gpuPriority){raise_priority(source,"source");raise_priority(fg,"fg");}
     else std::cout<<"GPU PRIORITY off"<<std::endl;
     int chosenHeight=opt.transferHeight<0?540:opt.transferHeight;
@@ -1353,7 +1353,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
     unsigned deliveryFull=0;double deliveryPublishMs=0;unsigned deliveryPublished=0;
     auto narrow=[](std::wstring const& text){std::string out;for(wchar_t c:text)out+=c==L'\u00d7'?'x':c<128?static_cast<char>(c):'?';return out;};
     bool linkSampled=false;std::ofstream limitLog(beside_exe(L"mirage-limit-log.txt"),std::ios::out|std::ios::trunc);
-    if(limitLog.is_open())limitLog<<"Mirage v1-beta3\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
+    if(limitLog.is_open())limitLog<<"Mirage v1-beta4\nsource "<<narrow(srcAdapter.desc.Description)<<"\nfg "<<narrow(a.desc.Description)
         <<"\nmultiplier "<<opt.multiplier<<" pacing "<<opt.pacing<<" transfer "<<w<<"x"<<h<<" output "<<ow<<"x"<<oh<<" cap "<<opt.base
         <<" gpu-priority "<<opt.gpuPriority<<" fermi-native "<<opt.fermiNative<<" cpu-motion "<<opt.cpuMotion<<" edge-motion "<<opt.edgeMotion<<" over-game "<<(opt.overlay?(opt.overlayAuto?"auto":"yes"):"NO")<<" display-bridge "<<bridge<<" flip "<<flipModel<<" waitable "<<(capacity.h!=nullptr)<<" background-throttle "<<(unthrottled?"off":"unknown")<<'\n';
     while(pump()&&IsWindow(src)&&!stop.stopped()){
@@ -1715,7 +1715,7 @@ static int live(Options const& opt,Adapter const& a,Adapter const& srcAdapter,Gp
                 <<" bridgeMs="<<(deliveryStats.bridged?deliveryStats.bridgeMs/deliveryStats.bridged:-1.0)<<"/"<<deliveryStats.maxBridgeMs
                 <<" refreshMs="<<std::setprecision(3)<<(delivery?delivery->refresh_ms():0.0)<<std::setprecision(1)
                 <<" skipped(old/queue/cut/same)="<<ageSkips<<'/'<<queueSkips<<'/'<<cuts<<'/'<<suppressed
-                <<" gpu%="<<ss.util<<"/"<<fs.util;cpuMotionMs=0;cpuMotionCount=0;
+                <<" unmatched="<<(cpuMotion?cpuMotion->unmatched:0u)<<" gpu%="<<ss.util<<"/"<<fs.util;if(cpuMotion)cpuMotion->unmatched=0;cpuMotionMs=0;cpuMotionCount=0;
             std::cout<<limitLine.str()<<std::endl;
             if(limitLog.is_open()){limitLog<<ms(end-start)/1000.0<<"s "<<limitLine.str()<<'\n';limitLog.flush();}
             // The link idles down on the desktop, so sample it again under game load.
@@ -1808,6 +1808,27 @@ static int motion_test(Gpu const& s,Gpu const& f){
         }
         p.edges=false;std::cout<<"EDGE MOTION mean squared error block="<<error[0]<<" edge-aware="<<error[1]<<std::endl;
         require(error[1]<error[0]*0.95,"Edge-aware motion did not reduce error.");
+    }
+    {   // A hard camera turn behind a weapon that holds still. A pair with nothing in common must repeat a real frame.
+        constexpr int FW=1280,FH=720,turn=300;
+        auto fixed=[](int x,int y){return x>=800&&y>=432;};
+        auto scene=[&](int shift,int seed){std::vector<uint8_t> out(size_t(FW)*FH*4);
+            for(int y=0;y<FH;++y)for(int x=0;x<FW;++x){auto k=(size_t(y)*FW+x)*4;
+                out[k]=out[k+1]=out[k+2]=fixed(x,y)?uint8_t(value(x+5000,y+900)/2+100):value(x-shift+seed,y);out[k+3]=255;}return out;};
+        auto s0=scene(0,0),middle=scene(turn/2,0),s1=scene(turn,0),other=scene(0,70000);
+        for(auto k=size_t(0);k<other.size();k+=4)other[k]=other[k+1]=other[k+2]=uint8_t(255-other[k]);
+        CpuMotion fast;fast.frame(s0.data(),FW,FH);require(fast.frame(s1.data(),FW,FH),"Fast turn has no vectors.");
+        Pipeline q(s,f,FW,FH);q.block=16;q.edges=true;auto back=texture(f,FW,FH,DXGI_FORMAT_R8G8B8A8_UNORM,0,true);
+        q.upload_cpu(s0.data(),0);q.upload_cpu(s1.data(),1);q.set_motion(fast);q.generate(0,1,true,0,0,true);f.ctx->CopyResource(back.get(),q.result.get());
+        size_t good[2]{},total[2]{};D3D11_MAPPED_SUBRESOURCE m{};check_hresult(f.ctx->Map(back.get(),0,D3D11_MAP_READ,0,&m));
+        for(int y=32;y<FH-32;++y)for(int x=192;x<FW-32;++x){
+            bool still=fixed(x,y);if(!still&&(x>FW-192||fixed(x+182,y+32)))continue;if(still&&!fixed(x-32,y-32))continue;
+            int got=static_cast<const uint8_t*>(m.pData)[size_t(y)*m.RowPitch+x*4];++total[still];good[still]+=std::abs(got-int(middle[(size_t(y)*FW+x)*4]))<=4;
+        }
+        f.ctx->Unmap(back.get(),0);
+        std::cout<<"FAST TURN "<<turn<<" px: scene="<<100.0*good[0]/total[0]<<"% weapon="<<100.0*good[1]/total[1]<<"% unexplained="<<fast.unexplained<<std::endl;
+        require(double(good[0])/total[0]>=0.95&&double(good[1])/total[1]>=0.95,"Fast camera turn reconstruction failed.");
+        require(fast.frame(other.data(),FW,FH)&&fast.texels[2]>=0.12f,"An unmatched pair was not repeated.");
     }
     std::cout<<"CPU MOTION TEST: 48-pixel pan reconstructed for all phases; search_ms="<<took<<std::endl;return 0;
 }

@@ -173,6 +173,17 @@ void Interpolate(uint3 id : SV_DispatchThreadID) {
             }
             float4 a=prevImage.Load(int3(bounded(p-da),0));
             float4 b=nextImage.Load(int3(bounded(p+db),0));
+            // Near the border only one frame contains the pixel. Do not blend in a stretched edge.
+            int2 pa=p-da,pb=p+db;bool lostA=any(pa!=bounded(pa)),lostB=any(pb!=bounded(pb));
+            // A moving pixel must not borrow from the weapon or HUD that covers its source.
+            [branch] if(blockSize==16&&dot(m.xy,m.xy)>64){
+                float2 atA=motionIn.Load(int3(bounded(pa)>>4,0)).xy,atB=motionIn.Load(int3(bounded(pb)>>4,0)).xy;
+                float limit=0.25*dot(m.xy,m.xy);
+                bool hideA=dot(atA,atA)<limit&&dot(atA-m.xy,atA-m.xy)>limit,hideB=dot(atB,atB)<limit&&dot(atB-m.xy,atB-m.xy)>limit;
+                if(!(lostA||hideA)||!(lostB||hideB)){lostA=lostA||hideA;lostB=lostB||hideB;}
+                else {imageOut[id.xy]=tagged(nextImage.Load(int3(p,0)).rgb,p);return;}
+            }
+            [branch] if(lostA!=lostB){imageOut[id.xy]=tagged(lostA?b.rgb:a.rgb,p);return;}
             // Optional conservative occlusion heuristic, not an optical-flow visibility proof.
             if((padding.y&4u)!=0){
                 float3 channelDelta=abs(a.rgb-b.rgb);
